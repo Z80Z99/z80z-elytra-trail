@@ -1,6 +1,6 @@
 plugins { id 'java'; id 'net.minecraftforge.gradle' version '[6.0,6.2)' }
 version = '1.1.0'
-group = 'cn.blockforge.generated.modedbbb538'
+group = 'com.github.z80z.elytratrail'
 base { archivesName = 'z80z-elytra-trail' }
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 minecraft {

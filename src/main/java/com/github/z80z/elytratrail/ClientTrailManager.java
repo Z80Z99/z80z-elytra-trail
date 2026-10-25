@@ -1,4 +1,4 @@
-package cn.blockforge.generated.modedbbb538;
+package com.github.z80z.elytratrail;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.ParticleStatus;
