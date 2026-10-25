@@ -4,6 +4,8 @@
 
 Minecraft 1.20.1 · Forge 47.4.0 · Java 17 · 客户端与服务端
 
+**[English](#english) | [简体中文](#简体中文)**
+
 ## 怎么玩
 
 1. 把模组 jar 放进客户端和服务器的 `mods` 文件夹。
@@ -52,3 +54,43 @@ Minecraft 1.20.1 · Forge 47.4.0 · Java 17 · 客户端与服务端
 ## 许可证
 
 MIT，详见 [LICENSE](LICENSE)。
+
+## English
+
+A Minecraft 1.20.1 Forge mod (Java 17, client & server) that draws continuous light ribbons, wingtip streams, stardust, water droplets and particle afterimages behind you while gliding with an elytra — 8 trail styles, dye recoloring and an in-game config screen.
+
+### How to play
+
+1. Put the jar in the client's and the server's `mods` folders.
+2. Wear an elytra and glide — the trail appears once you reach the configured speed.
+3. Right-click into the air with any dye to recolor your trail; the dye isn't consumed.
+4. Nearby players with the mod installed see your color, trail, stardust, droplets and afterimages.
+5. Press `K` in game to open the config (rebindable): Visual / Audio / Performance / Trigger categories, changes apply instantly and save automatically. The Trigger page is read-only on servers (the server decides).
+
+### Default behavior
+
+- Trail shows above 0.6 blocks/second glide speed
+- Streamline ribbon + wingtip lines together; styles: Dust (follows dye color), Rainbow, Flame, Soul Fire, Starlight, Enchanted, Electric, Cherry Blossom
+- Stardust density 0.05; more bubbles in rain; a particle afterimage every 0.5s
+- Wind sound scales with speed; a roar when firework boost starts
+- At most 200 mod particles per client per tick; auto-halved at low FPS or reduced particle settings
+
+### Install
+
+1. Install [Minecraft Forge 1.20.1-47.4.0](https://files.minecraftforge.net/net/minecraftforge/forge/index_1.20.1.html).
+2. Download the latest `z80z-elytra-trail-<version>.jar` from [Releases](https://github.com/Z80Z99/z80z-elytra-trail/releases).
+3. Put it in the `mods` folder on client and server.
+
+No third-party dependencies. Client-only install still shows your own trail, but other players need the mod to see your effects.
+
+### Config
+
+Two files after first launch:
+- `serverconfig/elytra_trails-server.toml` (per world) — server-wide trigger mode: `GLIDE`, `HIGH_SPEED`, `ROCKET_ONLY`, `CUSTOM`
+- `config/elytra_trails-client.toml` — your own visuals, stardust, droplets, afterimages, audio and performance options
+
+`CUSTOM` sets its own speed threshold and can require firework boosting.
+
+### License
+
+MIT, see [LICENSE](LICENSE).
