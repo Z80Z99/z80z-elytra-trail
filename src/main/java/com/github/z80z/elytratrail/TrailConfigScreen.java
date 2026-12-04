@@ -174,7 +174,7 @@ public final class TrailConfigScreen extends Screen {
         addRow(tr("opt.shape.name"), tr("opt.shape.tip"),
                 new CycleControl(cycleX(), 0, 116, shapeLabels,
                         () -> shapes.indexOf(TrailConfig.TRAIL_SHAPE.get()),
-                        index -> apply(TrailConfig.TRAIL_SHAPE, shapes.get(index)), this::persistClient), null);
+                        index -> setClient(TrailConfig.TRAIL_SHAPE, shapes.get(index))), null);
         List<TrailConfig.TrailStyle> styles = List.of(TrailConfig.TrailStyle.values());
         List<Component> styleLabels = styles.stream()
                 .map(style -> tr("enum.style." + style.name().toLowerCase(Locale.ROOT)))
@@ -182,44 +182,42 @@ public final class TrailConfigScreen extends Screen {
         addRow(tr("opt.style.name"), tr("opt.style.tip"),
                 new CycleControl(cycleX(), 0, 116, styleLabels,
                         () -> styles.indexOf(TrailConfig.TRAIL_STYLE.get()),
-                        index -> apply(TrailConfig.TRAIL_STYLE, styles.get(index)), this::persistClient), null);
+                        index -> setClient(TrailConfig.TRAIL_STYLE, styles.get(index))), null);
         addRow(tr("opt.stardust.name"), tr("opt.stardust.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.STARDUST::get,
-                        value -> apply(TrailConfig.STARDUST, value), this::persistClient), null);
+                        value -> setClient(TrailConfig.STARDUST, value)), null);
         addRow(tr("opt.stardust_density.name"), tr("opt.stardust_density.tip"),
                 new AccentSlider(sliderX(), 0, SLIDER_W, 0.0D, 1.0D, 0.01D,
-                        TrailConfig.STARDUST_DENSITY::get, value -> apply(TrailConfig.STARDUST_DENSITY, value), this::persistClient),
+                        TrailConfig.STARDUST_DENSITY::get, value -> setClient(TrailConfig.STARDUST_DENSITY, value)),
                 () -> Math.round(TrailConfig.STARDUST_DENSITY.get() * 100.0D) + "%");
         addRow(tr("opt.water_drops.name"), tr("opt.water_drops.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.WATER_DROPS::get,
-                        value -> apply(TrailConfig.WATER_DROPS, value), this::persistClient), null);
+                        value -> setClient(TrailConfig.WATER_DROPS, value)), null);
         addRow(tr("opt.afterimages.name"), tr("opt.afterimages.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.AFTERIMAGES::get,
-                        value -> apply(TrailConfig.AFTERIMAGES, value), this::persistClient), null);
+                        value -> setClient(TrailConfig.AFTERIMAGES, value)), null);
     }
 
     private void buildAudioRows() {
         addRow(tr("opt.wind_sound.name"), tr("opt.wind_sound.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.WIND_SOUND::get,
-                        value -> apply(TrailConfig.WIND_SOUND, value), this::persistClient), null);
+                        value -> setClient(TrailConfig.WIND_SOUND, value)), null);
         addRow(tr("opt.rocket_sound.name"), tr("opt.rocket_sound.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.ROCKET_SOUND::get,
-                        value -> apply(TrailConfig.ROCKET_SOUND, value), this::persistClient), null);
+                        value -> setClient(TrailConfig.ROCKET_SOUND, value)), null);
     }
 
     private void buildPerformanceRows() {
         addRow(tr("opt.smart_shedding.name"), tr("opt.smart_shedding.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.SMART_LOAD_SHEDDING::get,
-                        value -> apply(TrailConfig.SMART_LOAD_SHEDDING, value), this::persistClient), null);
+                        value -> setClient(TrailConfig.SMART_LOAD_SHEDDING, value)), null);
         addRow(tr("opt.particle_limit.name"), tr("opt.particle_limit.tip"),
                 new AccentSlider(sliderX(), 0, SLIDER_W, 20.0D, 200.0D, 5.0D,
-                        () -> TrailConfig.PARTICLE_LIMIT.get(), value -> apply(TrailConfig.PARTICLE_LIMIT, (int) Math.round(value)),
-                        this::persistClient),
+                        () -> TrailConfig.PARTICLE_LIMIT.get(), value -> setClient(TrailConfig.PARTICLE_LIMIT, (int) Math.round(value))),
                 () -> Integer.toString(TrailConfig.PARTICLE_LIMIT.get()));
         addRow(tr("opt.low_fps.name"), tr("opt.low_fps.tip"),
                 new AccentSlider(sliderX(), 0, SLIDER_W, 20.0D, 120.0D, 5.0D,
-                        () -> TrailConfig.LOW_FPS_THRESHOLD.get(), value -> apply(TrailConfig.LOW_FPS_THRESHOLD, (int) Math.round(value)),
-                        this::persistClient),
+                        () -> TrailConfig.LOW_FPS_THRESHOLD.get(), value -> setClient(TrailConfig.LOW_FPS_THRESHOLD, (int) Math.round(value))),
                 () -> Integer.toString(TrailConfig.LOW_FPS_THRESHOLD.get()));
     }
 
@@ -236,30 +234,30 @@ public final class TrailConfigScreen extends Screen {
         addRow(tr("opt.mode.name"), tr("opt.mode.tip"),
                 new CycleControl(cycleX(), 0, 116, modeLabels,
                         () -> modes.indexOf(TrailConfig.ACTIVATION_MODE.get()),
-                        index -> apply(TrailConfig.ACTIVATION_MODE, modes.get(index)), this::persistServer), null)
+                        index -> setServer(TrailConfig.ACTIVATION_MODE, modes.get(index))), null)
                 .control.active = editable;
         addRow(tr("opt.glide_speed.name"), tr("opt.glide_speed.tip"),
-                speedSlider(TrailConfig.GLIDE_SPEED::get, value -> apply(TrailConfig.GLIDE_SPEED, value)),
+                speedSlider(TrailConfig.GLIDE_SPEED::get, value -> setServer(TrailConfig.GLIDE_SPEED, value)),
                 () -> String.format(Locale.ROOT, "%.1f", TrailConfig.GLIDE_SPEED.get())).control.active = editable;
         addRow(tr("opt.high_speed.name"), tr("opt.high_speed.tip"),
-                speedSlider(TrailConfig.HIGH_SPEED::get, value -> apply(TrailConfig.HIGH_SPEED, value)),
+                speedSlider(TrailConfig.HIGH_SPEED::get, value -> setServer(TrailConfig.HIGH_SPEED, value)),
                 () -> String.format(Locale.ROOT, "%.1f", TrailConfig.HIGH_SPEED.get())).control.active = editable;
         addRow(tr("opt.custom_speed.name"), tr("opt.custom_speed.tip"),
-                speedSlider(TrailConfig.CUSTOM_SPEED::get, value -> apply(TrailConfig.CUSTOM_SPEED, value)),
+                speedSlider(TrailConfig.CUSTOM_SPEED::get, value -> setServer(TrailConfig.CUSTOM_SPEED, value)),
                 () -> String.format(Locale.ROOT, "%.1f", TrailConfig.CUSTOM_SPEED.get())).control.active = editable;
         addRow(tr("opt.custom_requires_rocket.name"), tr("opt.custom_requires_rocket.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.CUSTOM_REQUIRES_ROCKET::get,
-                        value -> apply(TrailConfig.CUSTOM_REQUIRES_ROCKET, value), this::persistServer), null)
+                        value -> setServer(TrailConfig.CUSTOM_REQUIRES_ROCKET, value)), null)
                 .control.active = editable;
         addRow(tr("opt.rocket_memory.name"), tr("opt.rocket_memory.tip"),
                 new AccentSlider(sliderX(), 0, SLIDER_W, 5.0D, 100.0D, 5.0D,
                         () -> TrailConfig.ROCKET_MEMORY_TICKS.get(),
-                        value -> apply(TrailConfig.ROCKET_MEMORY_TICKS, (int) Math.round(value)), this::persistServer),
+                        value -> setServer(TrailConfig.ROCKET_MEMORY_TICKS, (int) Math.round(value))),
                 () -> Integer.toString(TrailConfig.ROCKET_MEMORY_TICKS.get())).control.active = editable;
     }
 
     private AccentSlider speedSlider(DoubleSupplier getter, DoubleConsumer setter) {
-        return new AccentSlider(sliderX(), 0, SLIDER_W, 0.0D, 20.0D, 0.2D, getter, setter, this::persistServer);
+        return new AccentSlider(sliderX(), 0, SLIDER_W, 0.0D, 20.0D, 0.2D, getter, setter);
     }
 
     private Row addRow(Component label, Component tip, OptionWidget control, Supplier<String> valueText) {
@@ -295,50 +293,51 @@ public final class TrailConfigScreen extends Screen {
         return tab == Tab.ACTIVATION && activationReadOnly ? 22 : 0;
     }
 
-    private static <T> void apply(ForgeConfigSpec.ConfigValue<T> value, T newValue) {
+    /** 写入客户端配置值；值未变化时跳过（Forge 配置自带后台自动保存，无需手动落盘）。 */
+    private static <T> void setClient(ForgeConfigSpec.ConfigValue<T> value, T newValue) {
+        apply(value, newValue);
+    }
+
+    /** 写入服务端配置值（仅单人游戏可写）；值未变化时跳过。 */
+    private static <T> void setServer(ForgeConfigSpec.ConfigValue<T> value, T newValue) {
+        apply(value, newValue);
+    }
+
+    /** 写入并返回值是否发生变化。 */
+    private static <T> boolean apply(ForgeConfigSpec.ConfigValue<T> value, T newValue) {
+        T current = value.get();
+        if (current == newValue || current != null && current.equals(newValue)) {
+            return false;
+        }
         value.set(newValue);
         value.clearCache();
-    }
-
-    private void persistClient() {
-        if (TrailConfig.CLIENT_SPEC.isLoaded()) {
-            TrailConfig.CLIENT_SPEC.save();
-        }
-    }
-
-    private void persistServer() {
-        if (TrailConfig.SERVER_SPEC.isLoaded()) {
-            TrailConfig.SERVER_SPEC.save();
-        }
+        return true;
     }
 
     private void resetAll() {
-        apply(TrailConfig.TRAIL_SHAPE, TrailConfig.TRAIL_SHAPE.getDefault());
-        apply(TrailConfig.STARDUST, TrailConfig.STARDUST.getDefault());
-        apply(TrailConfig.STARDUST_DENSITY, TrailConfig.STARDUST_DENSITY.getDefault());
-        apply(TrailConfig.WATER_DROPS, TrailConfig.WATER_DROPS.getDefault());
-        apply(TrailConfig.AFTERIMAGES, TrailConfig.AFTERIMAGES.getDefault());
-        apply(TrailConfig.WIND_SOUND, TrailConfig.WIND_SOUND.getDefault());
-        apply(TrailConfig.ROCKET_SOUND, TrailConfig.ROCKET_SOUND.getDefault());
-        apply(TrailConfig.SMART_LOAD_SHEDDING, TrailConfig.SMART_LOAD_SHEDDING.getDefault());
-        apply(TrailConfig.PARTICLE_LIMIT, TrailConfig.PARTICLE_LIMIT.getDefault());
-        apply(TrailConfig.LOW_FPS_THRESHOLD, TrailConfig.LOW_FPS_THRESHOLD.getDefault());
-        persistClient();
+        setClient(TrailConfig.TRAIL_SHAPE, TrailConfig.TRAIL_SHAPE.getDefault());
+        setClient(TrailConfig.TRAIL_STYLE, TrailConfig.TRAIL_STYLE.getDefault());
+        setClient(TrailConfig.STARDUST, TrailConfig.STARDUST.getDefault());
+        setClient(TrailConfig.STARDUST_DENSITY, TrailConfig.STARDUST_DENSITY.getDefault());
+        setClient(TrailConfig.WATER_DROPS, TrailConfig.WATER_DROPS.getDefault());
+        setClient(TrailConfig.AFTERIMAGES, TrailConfig.AFTERIMAGES.getDefault());
+        setClient(TrailConfig.WIND_SOUND, TrailConfig.WIND_SOUND.getDefault());
+        setClient(TrailConfig.ROCKET_SOUND, TrailConfig.ROCKET_SOUND.getDefault());
+        setClient(TrailConfig.SMART_LOAD_SHEDDING, TrailConfig.SMART_LOAD_SHEDDING.getDefault());
+        setClient(TrailConfig.PARTICLE_LIMIT, TrailConfig.PARTICLE_LIMIT.getDefault());
+        setClient(TrailConfig.LOW_FPS_THRESHOLD, TrailConfig.LOW_FPS_THRESHOLD.getDefault());
         if (TrailConfig.SERVER_SPEC.isLoaded() && !activationReadOnly) {
-            apply(TrailConfig.ACTIVATION_MODE, TrailConfig.ACTIVATION_MODE.getDefault());
-            apply(TrailConfig.GLIDE_SPEED, TrailConfig.GLIDE_SPEED.getDefault());
-            apply(TrailConfig.HIGH_SPEED, TrailConfig.HIGH_SPEED.getDefault());
-            apply(TrailConfig.CUSTOM_SPEED, TrailConfig.CUSTOM_SPEED.getDefault());
-            apply(TrailConfig.CUSTOM_REQUIRES_ROCKET, TrailConfig.CUSTOM_REQUIRES_ROCKET.getDefault());
-            apply(TrailConfig.ROCKET_MEMORY_TICKS, TrailConfig.ROCKET_MEMORY_TICKS.getDefault());
-            persistServer();
+            setServer(TrailConfig.ACTIVATION_MODE, TrailConfig.ACTIVATION_MODE.getDefault());
+            setServer(TrailConfig.GLIDE_SPEED, TrailConfig.GLIDE_SPEED.getDefault());
+            setServer(TrailConfig.HIGH_SPEED, TrailConfig.HIGH_SPEED.getDefault());
+            setServer(TrailConfig.CUSTOM_SPEED, TrailConfig.CUSTOM_SPEED.getDefault());
+            setServer(TrailConfig.CUSTOM_REQUIRES_ROCKET, TrailConfig.CUSTOM_REQUIRES_ROCKET.getDefault());
+            setServer(TrailConfig.ROCKET_MEMORY_TICKS, TrailConfig.ROCKET_MEMORY_TICKS.getDefault());
         }
     }
 
     @Override
     public void onClose() {
-        persistClient();
-        persistServer();
         this.minecraft.setScreen(parent);
     }
 
@@ -596,22 +595,19 @@ public final class TrailConfigScreen extends Screen {
     private final class PillToggle extends OptionWidget {
         private final BooleanSupplier getter;
         private final Consumer<Boolean> setter;
-        private final Runnable persist;
         private float knob;
         private long lastFrame;
 
-        PillToggle(int x, int y, BooleanSupplier getter, Consumer<Boolean> setter, Runnable persist) {
+        PillToggle(int x, int y, BooleanSupplier getter, Consumer<Boolean> setter) {
             super(x, y, 36, 14, Component.empty(), true);
             this.getter = getter;
             this.setter = setter;
-            this.persist = persist;
             this.knob = getter.getAsBoolean() ? 1.0F : 0.0F;
         }
 
         @Override
         public void onClick(double mouseX, double mouseY) {
             setter.accept(!getter.getAsBoolean());
-            persist.run();
         }
 
         @Override
@@ -648,18 +644,16 @@ public final class TrailConfigScreen extends Screen {
         private final double step;
         private final DoubleSupplier getter;
         private final DoubleConsumer setter;
-        private final Runnable persist;
         private boolean dragging;
 
         AccentSlider(int x, int y, int width, double min, double max, double step,
-                     DoubleSupplier getter, DoubleConsumer setter, Runnable persist) {
+                     DoubleSupplier getter, DoubleConsumer setter) {
             super(x, y, width, 14, Component.empty(), true);
             this.min = min;
             this.max = max;
             this.step = step;
             this.getter = getter;
             this.setter = setter;
-            this.persist = persist;
         }
 
         private void setFromMouse(double mouseX) {
@@ -689,8 +683,7 @@ public final class TrailConfigScreen extends Screen {
         public boolean mouseReleased(double mouseX, double mouseY, int button) {
             if (dragging && button == 0) {
                 dragging = false;
-                persist.run();
-                return true;
+                    return true;
             }
             return super.mouseReleased(mouseX, mouseY, button);
         }
@@ -721,21 +714,18 @@ public final class TrailConfigScreen extends Screen {
         private final List<Component> labels;
         private final IntSupplier getter;
         private final IntConsumer setter;
-        private final Runnable persist;
 
         CycleControl(int x, int y, int width, List<Component> labels, IntSupplier getter,
-                     IntConsumer setter, Runnable persist) {
+                     IntConsumer setter) {
             super(x, y, width, 14, Component.empty(), true);
             this.labels = labels;
             this.getter = getter;
             this.setter = setter;
-            this.persist = persist;
         }
 
         @Override
         public void onClick(double mouseX, double mouseY) {
             setter.accept((getter.getAsInt() + 1) % labels.size());
-            persist.run();
         }
 
         @Override
@@ -743,8 +733,7 @@ public final class TrailConfigScreen extends Screen {
             if (active && visible && button == 1 && withinContent(mouseY) && clicked(mouseX, mouseY)) {
                 playDownSound(Minecraft.getInstance().getSoundManager());
                 setter.accept((getter.getAsInt() + labels.size() - 1) % labels.size());
-                persist.run();
-                return true;
+                    return true;
             }
             return super.mouseClicked(mouseX, mouseY, button);
         }

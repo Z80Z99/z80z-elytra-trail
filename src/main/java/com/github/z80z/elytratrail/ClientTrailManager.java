@@ -21,14 +21,18 @@ import org.joml.Vector3f;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Mod.EventBusSubscriber(modid = GeneratedMod.MOD_ID, value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ClientTrailManager {
-    private static final Map<Integer, TrailState> STATES = new HashMap<>();
+    /**
+     * 轨迹状态表。写：客户端 tick 线程（收包调度、tick 增删）；读：渲染线程每帧迭代。
+     * 两个线程不同，故用 ConcurrentHashMap；渲染侧遍历的是弱一致视图，不会抛 ConcurrentModificationException。
+     */
+    private static final Map<Integer, TrailState> STATES = new ConcurrentHashMap<>();
     private static final int HISTORY_LENGTH = 40;
     private static int particleBudget;
 
@@ -246,13 +250,9 @@ public final class ClientTrailManager {
         particleBudget--;
     }
 
+    /** 渲染器用：所有轨迹状态的只读视图（弱一致，可跨线程遍历）。 */
     public static java.util.Collection<TrailState> trails() {
-        return java.util.Collections.unmodifiableCollection(STATES.values());
-    }
-
-    /** 渲染器用：按实体 id 查询轨迹状态，以便计算插值头部锚点。 */
-    public static java.util.Map<Integer, TrailState> trailsById() {
-        return java.util.Collections.unmodifiableMap(STATES);
+        return STATES.values();
     }
 
     static final class TrailState {
