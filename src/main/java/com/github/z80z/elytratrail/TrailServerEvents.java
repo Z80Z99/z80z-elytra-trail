@@ -13,13 +13,67 @@ import net.minecraftforge.event.entity.player.PlayerInteractEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+
 @Mod.EventBusSubscriber(modid = GeneratedMod.MOD_ID, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class TrailServerEvents {
     public static final String COLOR_TAG = GeneratedMod.MOD_ID + ":trail_color";
     private static final String ROCKET_TICKS_TAG = GeneratedMod.MOD_ID + ":rocket_ticks";
     private static final int DEFAULT_COLOR = DyeColor.LIGHT_BLUE.getFireworkColor();
 
+    /** 激活期间的心跳间隔（tick）。必须小于客户端的 8 tick 超时阈值，取 6 留余量。 */
+    private static final int HEARTBEAT_TICKS = 6;
+
+    /** 每个玩家上次已发送的状态；只在状态跳变或心跳到期时发包，避免对不滑翔的玩家持续广播。 */
+    private static final Map<UUID, SentState> SENT = new HashMap<>();
+
+    private record SentState(boolean active, boolean rocketBoost, int color, long tick) {
+    }
+
     private TrailServerEvents() {
+    }
+
+    @SubscribeEvent
+    public static void onPlayerTick(TickEvent.PlayerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || event.player.level().isClientSide()) {
+            return;
+        }
+
+        int rocketTicks = event.player.getPersistentData().getInt(ROCKET_TICKS_TAG);
+        if (rocketTicks > 0) {
+            event.player.getPersistentData().putInt(ROCKET_TICKS_TAG, rocketTicks - 1);
+        }
+
+        if (!(event.player instanceof ServerPlayer serverPlayer)) {
+            return;
+        }
+
+        boolean rocketBoost = rocketTicks > 0;
+        double speed = serverPlayer.getDeltaMovement().length() * 20.0D;
+        boolean active = shouldShowTrail(serverPlayer.isFallFlying(), speed, rocketBoost);
+        int color = serverPlayer.getPersistentData().contains(COLOR_TAG)
+                ? serverPlayer.getPersistentData().getInt(COLOR_TAG)
+                : DEFAULT_COLOR;
+
+        // 状态跳变立即发包；激活期间按心跳间隔续发；不活跃且已通知过则静默。
+        SentState sent = SENT.get(serverPlayer.getUUID());
+        boolean changed = sent == null || sent.active() != active
+                || sent.rocketBoost() != rocketBoost || sent.color() != color;
+        boolean heartbeatDue = active && sent != null && serverPlayer.tickCount - sent.tick() >= HEARTBEAT_TICKS;
+        if (!changed && !heartbeatDue) {
+            return;
+        }
+
+        SENT.put(serverPlayer.getUUID(), new SentState(active, rocketBoost, color, serverPlayer.tickCount));
+        TrailNetwork.sendToTracking(serverPlayer,
+                new TrailNetwork.TrailStatePacket(serverPlayer.getId(), active, rocketBoost, speed, color));
+    }
+
+    @SubscribeEvent
+    public static void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+        SENT.remove(event.getEntity().getUUID());
     }
 
     @SubscribeEvent
@@ -43,32 +97,6 @@ public final class TrailServerEvents {
         if (stack.is(Items.FIREWORK_ROCKET) && event.getEntity().isFallFlying()) {
             event.getEntity().getPersistentData().putInt(ROCKET_TICKS_TAG, TrailConfig.ROCKET_MEMORY_TICKS.get());
         }
-    }
-
-    @SubscribeEvent
-    public static void onPlayerTick(TickEvent.PlayerTickEvent event) {
-        if (event.phase != TickEvent.Phase.END || event.player.level().isClientSide()) {
-            return;
-        }
-
-        int rocketTicks = event.player.getPersistentData().getInt(ROCKET_TICKS_TAG);
-        if (rocketTicks > 0) {
-            event.player.getPersistentData().putInt(ROCKET_TICKS_TAG, rocketTicks - 1);
-        }
-
-        if (!(event.player instanceof ServerPlayer serverPlayer) || serverPlayer.tickCount % 2 != 0) {
-            return;
-        }
-
-        boolean rocketBoost = rocketTicks > 0;
-        double speed = serverPlayer.getDeltaMovement().length() * 20.0D;
-        boolean active = shouldShowTrail(serverPlayer.isFallFlying(), speed, rocketBoost);
-        int color = serverPlayer.getPersistentData().contains(COLOR_TAG)
-                ? serverPlayer.getPersistentData().getInt(COLOR_TAG)
-                : DEFAULT_COLOR;
-
-        TrailNetwork.sendToTracking(serverPlayer,
-                new TrailNetwork.TrailStatePacket(serverPlayer.getId(), active, rocketBoost, speed, color));
     }
 
     private static boolean shouldShowTrail(boolean fallFlying, double speed, boolean rocketBoost) {

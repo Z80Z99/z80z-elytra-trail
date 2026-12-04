@@ -33,7 +33,7 @@ public final class ClientTrailManager {
      * 两个线程不同，故用 ConcurrentHashMap；渲染侧遍历的是弱一致视图，不会抛 ConcurrentModificationException。
      */
     private static final Map<Integer, TrailState> STATES = new ConcurrentHashMap<>();
-    private static final int HISTORY_LENGTH = 40;
+    static final int HISTORY_LENGTH = 40;
     private static int particleBudget;
 
     private ClientTrailManager() {
