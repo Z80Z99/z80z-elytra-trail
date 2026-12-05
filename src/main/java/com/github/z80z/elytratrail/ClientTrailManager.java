@@ -3,6 +3,7 @@ package com.github.z80z.elytratrail;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.ParticleStatus;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
@@ -96,6 +97,9 @@ public final class ClientTrailManager {
             updateAnchors(player, state);
             renderTrail(level, player, state, now);
             playWind(level, player, state, now);
+            if (player instanceof AbstractClientPlayer clientPlayer) {
+                ClientAfterimageRenderer.tick(clientPlayer, state);
+            }
         }
     }
 
@@ -173,10 +177,6 @@ public final class ClientTrailManager {
                 }
             }
         }
-
-        if (TrailConfig.AFTERIMAGES.get() && now % 10L == Math.floorMod(player.getId(), 10)) {
-            renderAfterimage(level, player, state.color);
-        }
     }
 
     private static double riseOf(TrailConfig.TrailStyle style) {
@@ -194,26 +194,6 @@ public final class ClientTrailManager {
             case SPARK -> ParticleTypes.ELECTRIC_SPARK;
             case CHERRY -> ParticleTypes.CHERRY_LEAVES;
         };
-    }
-
-    private static void renderAfterimage(ClientLevel level, Player player, int color) {
-        DustParticleOptions ghost = dust(color, 1.15F);
-        Vec3 movement = player.getDeltaMovement();
-        Vec3 back = movement.lengthSqr() > 1.0E-5D ? movement.normalize().scale(-0.8D) : Vec3.ZERO;
-        Vec3 base = player.position().add(back);
-        double[] heights = {0.15D, 0.48D, 0.82D, 1.12D, 1.42D};
-        double[] widths = {0.10D, 0.18D, 0.30D, 0.24D, 0.13D};
-        double yaw = Math.toRadians(player.getYRot());
-        Vec3 side = new Vec3(Math.cos(yaw), 0.0D, Math.sin(yaw));
-        for (int i = 0; i < heights.length; i++) {
-            spawn(level, ghost, base.add(0.0D, heights[i], 0.0D), 0.0D, 0.008D, 0.0D);
-            if (i > 0 && i < heights.length - 1) {
-                spawn(level, ghost, base.add(side.scale(widths[i])).add(0.0D, heights[i], 0.0D),
-                        0.0D, 0.008D, 0.0D);
-                spawn(level, ghost, base.add(side.scale(-widths[i])).add(0.0D, heights[i], 0.0D),
-                        0.0D, 0.008D, 0.0D);
-            }
-        }
     }
 
     private static void playWind(ClientLevel level, Player player, TrailState state, long now) {
@@ -265,6 +245,9 @@ public final class ClientTrailManager {
         double speed;
         int color = 0x66CCFF;
         long lastPacketTime;
+        /** 姿态快照队列（旧在前）；拖尾结束后不清空，由 ClientAfterimageRenderer 按寿命淘汰。 */
+        final ArrayDeque<AfterimageSnapshot> afterimages = new ArrayDeque<>();
+        long lastAfterimageTick = Long.MIN_VALUE / 2;
 
         TrailState(int entityId) {
             this.entityId = entityId;

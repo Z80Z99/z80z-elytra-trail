@@ -31,6 +31,14 @@ public final class TrailConfig {
     public static final ForgeConfigSpec.DoubleValue STARDUST_DENSITY;
     public static final ForgeConfigSpec.BooleanValue WATER_DROPS;
     public static final ForgeConfigSpec.BooleanValue AFTERIMAGES;
+    public static final ForgeConfigSpec.IntValue AFTERIMAGE_INTERVAL;
+    public static final ForgeConfigSpec.IntValue AFTERIMAGE_LIFETIME;
+    public static final ForgeConfigSpec.IntValue AFTERIMAGE_HEIGHT;
+    public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_SELF;
+    public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_OTHERS;
+    public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_ARMOR;
+    public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_ELYTRA;
+    public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_HELD_ITEMS;
     public static final ForgeConfigSpec.BooleanValue WIND_SOUND;
     public static final ForgeConfigSpec.BooleanValue ROCKET_SOUND;
     public static final ForgeConfigSpec.BooleanValue SMART_LOAD_SHEDDING;
@@ -60,6 +68,20 @@ public final class TrailConfig {
                 .defineInRange("stardustDensity", 0.05D, 0.0D, 1.0D);
         WATER_DROPS = client.define("waterDrops", true);
         AFTERIMAGES = client.define("afterimages", true);
+        client.pop();
+
+        client.push("afterimage");
+        AFTERIMAGE_INTERVAL = client.comment("Game ticks between two afterimages (20 ticks = 1 second)")
+                .defineInRange("intervalTicks", 10, 4, 40);
+        AFTERIMAGE_LIFETIME = client.comment("How long an afterimage stays before it has fully faded out")
+                .defineInRange("lifetimeTicks", 30, 10, 100);
+        AFTERIMAGE_HEIGHT = client.comment("Share of the body height drawn from the feet upwards (percent); its top fades out")
+                .defineInRange("bodyHeightPercent", 100, 33, 100);
+        AFTERIMAGE_SELF = client.define("showSelf", true);
+        AFTERIMAGE_OTHERS = client.define("showOthers", true);
+        AFTERIMAGE_ARMOR = client.define("showArmor", true);
+        AFTERIMAGE_ELYTRA = client.define("showElytra", true);
+        AFTERIMAGE_HELD_ITEMS = client.define("showHeldItems", true);
         client.pop();
 
         client.push("audio");

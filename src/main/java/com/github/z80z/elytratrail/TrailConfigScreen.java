@@ -49,7 +49,7 @@ public final class TrailConfigScreen extends Screen {
     private static final int VALUE_W = 42;
     private static final int DOT_COUNT = 26;
 
-    private enum Tab { VISUALS, AUDIO, PERFORMANCE, ACTIVATION }
+    private enum Tab { VISUALS, AFTERIMAGE, AUDIO, PERFORMANCE, ACTIVATION }
 
     private static final class Row {
         final Component label;
@@ -99,8 +99,8 @@ public final class TrailConfigScreen extends Screen {
         }
     }
 
-    private static Component tr(String key) {
-        return Component.translatable("config.z80z_elytra_trail." + key);
+    private static Component tr(String key, Object... args) {
+        return Component.translatable("config.z80z_elytra_trail." + key, args);
     }
 
     @Override
@@ -109,7 +109,7 @@ public final class TrailConfigScreen extends Screen {
         rows.clear();
 
         panelW = Math.min(width - 24, 470);
-        panelH = Math.min(height - 16, 240);
+        panelH = Math.min(height - 16, 300);
         panelX = (width - panelW) / 2;
         panelY = (height - panelH) / 2;
         contentX = panelX + 108;
@@ -118,6 +118,7 @@ public final class TrailConfigScreen extends Screen {
         contentBottom = panelY + panelH - 30;
         scrollY = 0;
 
+        tabButtons.clear();
         Tab[] tabs = Tab.values();
         for (int i = 0; i < tabs.length; i++) {
             tabButtons.add(new TabButton(panelX + 8, panelY + 36 + i * 21, 92, 18, tabs[i]));
@@ -160,6 +161,7 @@ public final class TrailConfigScreen extends Screen {
 
         switch (tab) {
             case VISUALS -> buildVisualRows();
+            case AFTERIMAGE -> buildAfterimageRows();
             case AUDIO -> buildAudioRows();
             case PERFORMANCE -> buildPerformanceRows();
             case ACTIVATION -> buildActivationRows();
@@ -193,9 +195,46 @@ public final class TrailConfigScreen extends Screen {
         addRow(tr("opt.water_drops.name"), tr("opt.water_drops.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.WATER_DROPS::get,
                         value -> setClient(TrailConfig.WATER_DROPS, value)), null);
+    }
+
+    private void buildAfterimageRows() {
         addRow(tr("opt.afterimages.name"), tr("opt.afterimages.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.AFTERIMAGES::get,
                         value -> setClient(TrailConfig.AFTERIMAGES, value)), null);
+        addRow(tr("opt.afterimage_interval.name"), tr("opt.afterimage_interval.tip"),
+                new AccentSlider(sliderX(), 0, SLIDER_W, 4.0D, 40.0D, 1.0D,
+                        () -> TrailConfig.AFTERIMAGE_INTERVAL.get(),
+                        value -> setClient(TrailConfig.AFTERIMAGE_INTERVAL, (int) Math.round(value))),
+                () -> seconds(TrailConfig.AFTERIMAGE_INTERVAL.get()));
+        addRow(tr("opt.afterimage_lifetime.name"), tr("opt.afterimage_lifetime.tip"),
+                new AccentSlider(sliderX(), 0, SLIDER_W, 10.0D, 100.0D, 5.0D,
+                        () -> TrailConfig.AFTERIMAGE_LIFETIME.get(),
+                        value -> setClient(TrailConfig.AFTERIMAGE_LIFETIME, (int) Math.round(value))),
+                () -> seconds(TrailConfig.AFTERIMAGE_LIFETIME.get()));
+        addRow(tr("opt.afterimage_height.name"), tr("opt.afterimage_height.tip"),
+                new AccentSlider(sliderX(), 0, SLIDER_W, 33.0D, 100.0D, 1.0D,
+                        () -> TrailConfig.AFTERIMAGE_HEIGHT.get(),
+                        value -> setClient(TrailConfig.AFTERIMAGE_HEIGHT, (int) Math.round(value))),
+                () -> TrailConfig.AFTERIMAGE_HEIGHT.get() + "%");
+        addRow(tr("opt.afterimage_self.name"), tr("opt.afterimage_self.tip"),
+                new PillToggle(toggleX(), 0, TrailConfig.AFTERIMAGE_SELF::get,
+                        value -> setClient(TrailConfig.AFTERIMAGE_SELF, value)), null);
+        addRow(tr("opt.afterimage_others.name"), tr("opt.afterimage_others.tip"),
+                new PillToggle(toggleX(), 0, TrailConfig.AFTERIMAGE_OTHERS::get,
+                        value -> setClient(TrailConfig.AFTERIMAGE_OTHERS, value)), null);
+        addRow(tr("opt.afterimage_armor.name"), tr("opt.afterimage_armor.tip"),
+                new PillToggle(toggleX(), 0, TrailConfig.AFTERIMAGE_ARMOR::get,
+                        value -> setClient(TrailConfig.AFTERIMAGE_ARMOR, value)), null);
+        addRow(tr("opt.afterimage_elytra.name"), tr("opt.afterimage_elytra.tip"),
+                new PillToggle(toggleX(), 0, TrailConfig.AFTERIMAGE_ELYTRA::get,
+                        value -> setClient(TrailConfig.AFTERIMAGE_ELYTRA, value)), null);
+        addRow(tr("opt.afterimage_held_items.name"), tr("opt.afterimage_held_items.tip"),
+                new PillToggle(toggleX(), 0, TrailConfig.AFTERIMAGE_HELD_ITEMS::get,
+                        value -> setClient(TrailConfig.AFTERIMAGE_HELD_ITEMS, value)), null);
+    }
+
+    private static String seconds(int ticks) {
+        return tr("unit.seconds", String.format(Locale.ROOT, "%.1f", ticks / 20.0D)).getString();
     }
 
     private void buildAudioRows() {
@@ -286,7 +325,12 @@ public final class TrailConfigScreen extends Screen {
             row.control.setY(y + 6);
             y += ROW_HEIGHT;
         }
-        maxScroll = Math.max(0, contentTop + noteOffset() + rows.size() * ROW_HEIGHT - contentBottom);
+        int contentHeight = noteOffset() + rows.size() * ROW_HEIGHT;
+        Component note = tabNote();
+        if (note != null) {
+            contentHeight += 2 + font.split(note, contentRight - contentX).size() * 10;
+        }
+        maxScroll = Math.max(0, contentTop + contentHeight - contentBottom);
     }
 
     private int noteOffset() {
@@ -321,6 +365,14 @@ public final class TrailConfigScreen extends Screen {
         setClient(TrailConfig.STARDUST_DENSITY, TrailConfig.STARDUST_DENSITY.getDefault());
         setClient(TrailConfig.WATER_DROPS, TrailConfig.WATER_DROPS.getDefault());
         setClient(TrailConfig.AFTERIMAGES, TrailConfig.AFTERIMAGES.getDefault());
+        setClient(TrailConfig.AFTERIMAGE_INTERVAL, TrailConfig.AFTERIMAGE_INTERVAL.getDefault());
+        setClient(TrailConfig.AFTERIMAGE_LIFETIME, TrailConfig.AFTERIMAGE_LIFETIME.getDefault());
+        setClient(TrailConfig.AFTERIMAGE_HEIGHT, TrailConfig.AFTERIMAGE_HEIGHT.getDefault());
+        setClient(TrailConfig.AFTERIMAGE_SELF, TrailConfig.AFTERIMAGE_SELF.getDefault());
+        setClient(TrailConfig.AFTERIMAGE_OTHERS, TrailConfig.AFTERIMAGE_OTHERS.getDefault());
+        setClient(TrailConfig.AFTERIMAGE_ARMOR, TrailConfig.AFTERIMAGE_ARMOR.getDefault());
+        setClient(TrailConfig.AFTERIMAGE_ELYTRA, TrailConfig.AFTERIMAGE_ELYTRA.getDefault());
+        setClient(TrailConfig.AFTERIMAGE_HELD_ITEMS, TrailConfig.AFTERIMAGE_HELD_ITEMS.getDefault());
         setClient(TrailConfig.WIND_SOUND, TrailConfig.WIND_SOUND.getDefault());
         setClient(TrailConfig.ROCKET_SOUND, TrailConfig.ROCKET_SOUND.getDefault());
         setClient(TrailConfig.SMART_LOAD_SHEDDING, TrailConfig.SMART_LOAD_SHEDDING.getDefault());
@@ -444,16 +496,22 @@ public final class TrailConfigScreen extends Screen {
     }
 
     private void renderTabNote(GuiGraphics graphics) {
-        Component note = switch (tab) {
-            case AUDIO -> tr("note.audio");
-            case PERFORMANCE -> tr("note.performance");
-            default -> null;
-        };
+        Component note = tabNote();
         if (note == null) {
             return;
         }
         int y = contentTop + noteOffset() + rows.size() * ROW_HEIGHT - scrollY + 2;
         renderLines(graphics, note, TEXT_DIM, y);
+    }
+
+    /** 列表底部的页签说明；layoutRows 计算可滚动高度时也要算上它，否则行数多的页签滚到底也看不到。 */
+    private Component tabNote() {
+        return switch (tab) {
+            case AFTERIMAGE -> tr("note.afterimage");
+            case AUDIO -> tr("note.audio");
+            case PERFORMANCE -> tr("note.performance");
+            default -> null;
+        };
     }
 
     private void renderLines(GuiGraphics graphics, Component note, int color, int startY) {
@@ -508,6 +566,7 @@ public final class TrailConfigScreen extends Screen {
     private static Component tabLabel(Tab tab) {
         return switch (tab) {
             case VISUALS -> tr("tab.visuals");
+            case AFTERIMAGE -> tr("tab.afterimage");
             case AUDIO -> tr("tab.audio");
             case PERFORMANCE -> tr("tab.performance");
             case ACTIVATION -> tr("tab.activation");
