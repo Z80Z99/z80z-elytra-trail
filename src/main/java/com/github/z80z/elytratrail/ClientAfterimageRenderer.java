@@ -11,6 +11,7 @@ import net.minecraft.client.model.geom.ModelLayers;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.renderer.ItemInHandRenderer;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
@@ -19,6 +20,7 @@ import net.minecraft.client.renderer.entity.RenderLayerParent;
 import net.minecraft.client.renderer.entity.layers.HumanoidArmorLayer;
 import net.minecraft.client.renderer.entity.layers.PlayerItemInHandLayer;
 import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
@@ -30,6 +32,7 @@ import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.CrossbowItem;
 import net.minecraft.world.item.DyeableLeatherItem;
+import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.UseAnim;
@@ -43,9 +46,7 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
 import java.util.ArrayDeque;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * 身姿残影：滑翔期间每隔若干 tick 留下一份"当时姿态"的玩家模型拷贝，半透明绘制在历史位置，
@@ -62,13 +63,18 @@ import java.util.Map;
  * <p>盔甲与手持物直接复用原版图层，只是把它请求的渲染类型改道成"同贴图的半透明类型"，
  * 这样它们和身体一样可透、同样参与高度渐变；装备取自玩家当前身上（残影只存活一两秒，足够）。
  * 鞘翅翅膀的角度取原版逐帧平滑后存在实体上的 elytraRotX/Y/Z，不需要自己复刻。
+ *
+ * <p>手持物里由自定义渲染器绘制的（TACZ 枪械、盾、旗帜等）不画：这类渲染器可能无视传入的缓冲，
+ * 直接往原版的全局缓冲里画成不透明。判断依据与原版 ItemRenderer 相同，即物品模型 isCustomRenderer()。
+ *
+ * <p>单色残影走 {@link GhostRenderType}：状态与 entityTranslucent 相同，只换着色器，见 {@link GhostShader}。
  */
 @Mod.EventBusSubscriber(modid = GeneratedMod.MOD_ID, value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ClientAfterimageRenderer {
 
     private static final float BASE_ALPHA = 0.55F;
 
-    /** 淡入时长：刚生成时与真人本体重叠，等本体离开再显现。 */
+    /** 减慢新残影的出现，让位置间隔很小时也能平滑显现。 */
     private static final float FADE_IN_TICKS = 3.0F;
 
     /** 身体局部空间的头顶高度（脚 = 0）：头方块顶 32 单位 × 1/16 × 玩家模型的 0.9375 缩放。 */
@@ -82,6 +88,9 @@ public final class ClientAfterimageRenderer {
     private static final float NEAR_FADE_END = 2.0F;
 
     private static final double CULL_DISTANCE_SQR = 64.0D * 64.0D;
+
+    /** 每个玩家同时存在的残影上限：间隔很短且存留很长时，用来限制每帧的绘制开销。 */
+    private static final int MAX_AFTERIMAGES = 32;
 
     /** 原版 ElytraLayer.WINGS_LOCATION（私有），未装鞘翅贴图 / 披风时用。 */
     private static final ResourceLocation VANILLA_WINGS =
@@ -115,7 +124,7 @@ public final class ClientAfterimageRenderer {
 
     private static HumanoidArmorLayer<AbstractClientPlayer, PlayerModel<AbstractClientPlayer>, HumanoidModel<AbstractClientPlayer>> armorWide;
     private static HumanoidArmorLayer<AbstractClientPlayer, PlayerModel<AbstractClientPlayer>, HumanoidModel<AbstractClientPlayer>> armorSlim;
-    private static PlayerItemInHandLayer<AbstractClientPlayer, PlayerModel<AbstractClientPlayer>> heldItems;
+    private static GhostHeldItems heldItems;
 
     private static final GhostBuffers GHOST = new GhostBuffers();
     private static final HeightFadeConsumer FADE = new HeightFadeConsumer();
@@ -129,8 +138,14 @@ public final class ClientAfterimageRenderer {
     private static boolean optArmor = true;
     private static boolean optElytra = true;
     private static boolean optHeldItems = true;
+    private static boolean optMono = false;
 
     private ClientAfterimageRenderer() {
+    }
+
+    /** 实际生效的存留时长：按间隔生成时，在达到数量上限之前让最旧的残影完全淡出。 */
+    private static int effectiveLifetime(int interval) {
+        return Math.min(TrailConfig.AFTERIMAGE_LIFETIME.get(), MAX_AFTERIMAGES * interval);
     }
 
     /**
@@ -139,20 +154,21 @@ public final class ClientAfterimageRenderer {
      */
     static void tick(AbstractClientPlayer player, ClientTrailManager.TrailState state) {
         ArrayDeque<AfterimageSnapshot> snapshots = state.afterimages;
+        int interval = TrailConfig.AFTERIMAGE_INTERVAL.get();
+        int lifetime = effectiveLifetime(interval);
         int now = player.tickCount;
-        int lifetime = TrailConfig.AFTERIMAGE_LIFETIME.get();
         while (!snapshots.isEmpty() && snapshots.peekFirst().expired(now, lifetime)) {
             snapshots.removeFirst();
         }
 
-        if (!TrailConfig.AFTERIMAGES.get() || hidden(player)) {
+        if (!TrailConfig.AFTERIMAGES.get() || hidden(player)
+                || TrailConfig.AFTERIMAGE_ROCKET_ONLY.get() && !state.rocketBoost) {
             return;
         }
         boolean self = player == Minecraft.getInstance().player;
         if (self ? !TrailConfig.AFTERIMAGE_SELF.get() : !TrailConfig.AFTERIMAGE_OTHERS.get()) {
             return;
         }
-        int interval = TrailConfig.AFTERIMAGE_INTERVAL.get();
         if (now - state.lastAfterimageTick < interval) {
             return;
         }
@@ -164,16 +180,23 @@ public final class ClientAfterimageRenderer {
         List<ModelPart> parts = slim ? slimParts : wideParts;
         pose(model, player, 1.0F);
 
+        // 沿玩家朝向的水平反方向后移：刚生成的残影不再和真人模型重合（深度相同会闪烁），第一人称下也落在相机后方。
+        // 用朝向而不是速度方向：转弯时身体跟着视线走、速度会滞后，沿朝向后移才保证两者分开。
+        double offset = TrailConfig.AFTERIMAGE_BACK_OFFSET.get();
+        float yawRad = player.yBodyRot * Mth.DEG_TO_RAD;
+        double x = player.getX() + Math.sin(yawRad) * offset;
+        double z = player.getZ() - Math.cos(yawRad) * offset;
+
         state.afterimages.addLast(new AfterimageSnapshot(
                 AfterimageParts.capture(parts), AfterimageParts.visibleMask(parts),
-                player.getX(), player.getY(), player.getZ(),
+                x, player.getY(), z,
                 player.yBodyRot, player.getXRot(), player.getFallFlyingTicks(),
                 player.isAutoSpinAttack(), player.isFullyFrozen(),
                 player.getViewVector(1.0F), player.getDeltaMovementLerped(1.0F),
                 player.elytraRotX, player.elytraRotY, player.elytraRotZ, wingOffsetY(player),
                 slim, player.getSkinTextureLocation(), elytraTexture(player),
                 now));
-        int max = lifetime / interval + 1;
+        int max = (lifetime + interval - 1) / interval;
         while (snapshots.size() > max) {
             snapshots.removeFirst();
         }
@@ -182,6 +205,20 @@ public final class ClientAfterimageRenderer {
     /** 隐身 / 旁观状态的玩家不留残影：否则残影会暴露隐身玩家的位置。 */
     private static boolean hidden(AbstractClientPlayer player) {
         return player.isInvisible() || player.isSpectator();
+    }
+
+    /** 这只手里的物品是否由自定义渲染器绘制；这类物品不画在残影上。判定方式与原版 renderStatic → render 一致。 */
+    private static boolean customRendered(AbstractClientPlayer player, InteractionHand hand) {
+        ItemStack stack = player.getItemInHand(hand);
+        if (stack.isEmpty()) {
+            return false;
+        }
+        boolean main = hand == InteractionHand.MAIN_HAND;
+        boolean right = (player.getMainArm() == HumanoidArm.RIGHT) == main;
+        ItemDisplayContext display = right ? ItemDisplayContext.THIRD_PERSON_RIGHT_HAND : ItemDisplayContext.THIRD_PERSON_LEFT_HAND;
+        BakedModel model = Minecraft.getInstance().getItemRenderer().getModel(stack, player.level(), player,
+                player.getId() + display.ordinal());
+        return model.isCustomRenderer() || stack.is(Items.TRIDENT);
     }
 
     /** 复刻原版 ElytraModel.setupAnim 的翼根高度偏移（模型像素）：只有"没在飞且在潜行"时才把翅膀下移。 */
@@ -251,11 +288,18 @@ public final class ClientAfterimageRenderer {
         if (level == null) {
             return;
         }
-        int lifetime = TrailConfig.AFTERIMAGE_LIFETIME.get();
+        int interval = TrailConfig.AFTERIMAGE_INTERVAL.get();
+        int lifetime = effectiveLifetime(interval);
         optBodyFraction = TrailConfig.AFTERIMAGE_HEIGHT.get() / 100.0F;
         optArmor = TrailConfig.AFTERIMAGE_ARMOR.get();
         optElytra = TrailConfig.AFTERIMAGE_ELYTRA.get();
         optHeldItems = TrailConfig.AFTERIMAGE_HELD_ITEMS.get();
+        // 着色器还没加载好（或加载失败）时退回普通贴图渲染
+        optMono = TrailConfig.AFTERIMAGE_MONOCHROME.get() && GhostShader.instance() != null;
+        if (optMono) {
+            GhostShader.configure(TrailConfig.AFTERIMAGE_COLOR.get(),
+                    TrailConfig.AFTERIMAGE_MONO_STYLE.get() == TrailConfig.MonoStyle.SHADED);
+        }
 
         Vec3 camPos = event.getCamera().getPosition();
         float partialTick = event.getPartialTick();
@@ -278,6 +322,10 @@ public final class ClientAfterimageRenderer {
             if (dx * dx + dy * dy + dz * dz > CULL_DISTANCE_SQR) {
                 continue;
             }
+            // 装备每个玩家每帧只判定一次，下面的残影共用；手持物判定需在调用原版图层之前完成。
+            boolean drawArmor = optArmor && hasArmor(player);
+            boolean drawMainHand = optHeldItems && !player.getMainHandItem().isEmpty() && !customRendered(player, InteractionHand.MAIN_HAND);
+            boolean drawOffHand = optHeldItems && !player.getOffhandItem().isEmpty() && !customRendered(player, InteractionHand.OFF_HAND);
             for (AfterimageSnapshot snapshot : snapshots) {
                 // 过期的快照已完全透明；真正的淘汰在 tick 侧做，这里只读
                 float alpha = snapshot.alpha(now, lifetime, BASE_ALPHA, FADE_IN_TICKS);
@@ -289,7 +337,7 @@ public final class ClientAfterimageRenderer {
                     pose.translate(-camPos.x, -camPos.y, -camPos.z);
                     pushed = true;
                 }
-                RenderType drawn = draw(pose, buffers, level, snapshot, player, alpha);
+                RenderType drawn = draw(pose, buffers, level, snapshot, player, alpha, drawArmor, drawMainHand, drawOffHand);
                 if (drawn != null) {
                     pending = drawn;
                 }
@@ -306,7 +354,8 @@ public final class ClientAfterimageRenderer {
 
     /** 画一个残影；返回最后提交的渲染类型（供调用方 flush），离相机太近时跳过并返回 null。 */
     private static RenderType draw(PoseStack pose, MultiBufferSource.BufferSource buffers, ClientLevel level,
-                                   AfterimageSnapshot snapshot, AbstractClientPlayer player, float alpha) {
+                                   AfterimageSnapshot snapshot, AbstractClientPlayer player, float alpha,
+                                   boolean drawArmor, boolean drawMainHand, boolean drawOffHand) {
         boolean slim = snapshot.slim;
         PlayerModel<AbstractClientPlayer> model = slim ? slimModel : wideModel;
         List<ModelPart> parts = slim ? slimParts : wideParts;
@@ -339,12 +388,12 @@ public final class ClientAfterimageRenderer {
         float fadeInv = optBodyFraction >= 1.0F ? 0.0F : 1.0F / Math.max(1.0E-3F, cutY * FADE_FRACTION);
         FADE.begin(root, alpha, cutY, fadeInv);
 
-        RenderType skin = RenderType.entityTranslucent(snapshot.skinTexture);
+        RenderType skin = translucent(snapshot.skinTexture);
         FADE.target = buffers.getBuffer(skin);
         model.renderToBuffer(pose, FADE, light, OverlayTexture.NO_OVERLAY, 1.0F, 1.0F, 1.0F, 1.0F);
         RenderType last = skin;
 
-        if (optArmor) {
+        if (drawArmor) {
             layerParent = model;
             GHOST.begin(buffers);
             routeArmor(player);
@@ -364,18 +413,18 @@ public final class ClientAfterimageRenderer {
             leftWing.zRot = snapshot.wingZRot;
             rightWing.zRot = -snapshot.wingZRot;
             leftWing.y = rightWing.y = snapshot.wingOffsetY;
-            RenderType wings = RenderType.entityTranslucent(snapshot.elytraTexture);
+            RenderType wings = translucent(snapshot.elytraTexture);
             FADE.target = buffers.getBuffer(wings);
             rightWing.render(pose, FADE, light, OverlayTexture.NO_OVERLAY, 1.0F, 1.0F, 1.0F, 1.0F);
             leftWing.render(pose, FADE, light, OverlayTexture.NO_OVERLAY, 1.0F, 1.0F, 1.0F, 1.0F);
             pose.popPose();
             last = wings;
         }
-        if (optHeldItems) {
+        if (drawMainHand || drawOffHand) {
             layerParent = model;
             GHOST.begin(buffers);
             routeItems();
-            heldItems.render(pose, GHOST, light, player, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F);
+            heldItems.renderHands(player, pose, GHOST, light, drawMainHand, drawOffHand);
             RenderType gear = GHOST.takeLast();
             if (gear != null) {
                 last = gear;
@@ -383,6 +432,20 @@ public final class ClientAfterimageRenderer {
         }
         pose.popPose();
         return last;
+    }
+
+    /** 身体 / 鞘翅用的半透明渲染类型；单色模式下换成自己的着色器版本。 */
+    private static RenderType translucent(ResourceLocation texture) {
+        return optMono ? GhostRenderType.mono(texture) : RenderType.entityTranslucent(texture);
+    }
+
+    private static boolean hasArmor(AbstractClientPlayer player) {
+        for (EquipmentSlot slot : ARMOR_SLOTS) {
+            if (player.getItemBySlot(slot).getItem() instanceof ArmorItem armor && armor.getEquipmentSlot() == slot) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 登记原版盔甲层本帧会请求的渲染类型：各槽位贴图（皮革另有 overlay）与盔甲纹饰图集。 */
@@ -527,7 +590,43 @@ public final class ClientAfterimageRenderer {
                 new HumanoidModel<>(models.bakeLayer(ModelLayers.PLAYER_SLIM_INNER_ARMOR)),
                 new HumanoidModel<>(models.bakeLayer(ModelLayers.PLAYER_SLIM_OUTER_ARMOR)),
                 minecraft.getModelManager());
-        heldItems = new PlayerItemInHandLayer<>(PARENT, minecraft.getEntityRenderDispatcher().getItemInHandRenderer());
+        heldItems = new GhostHeldItems(minecraft.getEntityRenderDispatcher().getItemInHandRenderer());
+    }
+
+    /**
+     * 原版 PlayerItemInHandLayer 的按手版本。自定义渲染器的物品（见 {@link #customRendered}）在调用前就被跳过，
+     * 其余物品与原版 render 的处理一致：先右手后左手，幼年体缩小。
+     */
+    private static final class GhostHeldItems
+            extends PlayerItemInHandLayer<AbstractClientPlayer, PlayerModel<AbstractClientPlayer>> {
+
+        GhostHeldItems(ItemInHandRenderer itemInHandRenderer) {
+            super(PARENT, itemInHandRenderer);
+        }
+
+        void renderHands(AbstractClientPlayer player, PoseStack pose, MultiBufferSource buffer, int light,
+                         boolean drawMainHand, boolean drawOffHand) {
+            boolean rightHanded = player.getMainArm() == HumanoidArm.RIGHT;
+            ItemStack right = rightHanded ? player.getMainHandItem() : player.getOffhandItem();
+            ItemStack left = rightHanded ? player.getOffhandItem() : player.getMainHandItem();
+            boolean drawRight = rightHanded ? drawMainHand : drawOffHand;
+            boolean drawLeft = rightHanded ? drawOffHand : drawMainHand;
+
+            pose.pushPose();
+            if (layerParent.young) {
+                pose.translate(0.0D, 0.75D, 0.0D);
+                pose.scale(0.5F, 0.5F, 0.5F);
+            }
+            if (drawRight) {
+                renderArmWithItem(player, right, ItemDisplayContext.THIRD_PERSON_RIGHT_HAND, HumanoidArm.RIGHT,
+                        pose, buffer, light);
+            }
+            if (drawLeft) {
+                renderArmWithItem(player, left, ItemDisplayContext.THIRD_PERSON_LEFT_HAND, HumanoidArm.LEFT,
+                        pose, buffer, light);
+            }
+            pose.popPose();
+        }
     }
 
     /**
@@ -546,15 +645,20 @@ public final class ClientAfterimageRenderer {
             this.alpha = alpha;
             this.cutY = cutY;
             this.fadeInv = fadeInv;
-            this.inverse.set(root).invert();
+            if (fadeInv > 0.0F) {
+                inverse.set(root).invert();
+            }
         }
 
-        /** 输入的顶点是相机相对坐标，经根矩阵求逆回到身体局部空间（y = 离脚高度）。 */
+        /** 输入的顶点是相机相对坐标；仅在高度渐变开启时变换回身体局部空间。 */
         @Override
         public void vertex(float x, float y, float z, float red, float green, float blue, float a,
                            float u, float v, int overlay, int light, float nx, float ny, float nz) {
-            inverse.transformPosition(x, y, z, local);
-            float heightFade = fadeInv > 0.0F ? Mth.clamp((cutY - local.y) * fadeInv, 0.0F, 1.0F) : 1.0F;
+            float heightFade = 1.0F;
+            if (fadeInv > 0.0F) {
+                inverse.transformPosition(x, y, z, local);
+                heightFade = Mth.clamp((cutY - local.y) * fadeInv, 0.0F, 1.0F);
+            }
             target.vertex(x, y, z, red, green, blue, a * alpha * heightFade, u, v, overlay, light, nx, ny, nz);
         }
 
@@ -609,18 +713,28 @@ public final class ClientAfterimageRenderer {
      * 没登记的类型（附魔光效、自定义渲染器自带的贴图）交出一个丢弃一切的空消费者。
      */
     private static final class GhostBuffers implements MultiBufferSource {
-        private final Map<RenderType, RenderType> routes = new HashMap<>();
+        /** 盔甲最多 4 槽（皮革各多一张 overlay）+ 纹饰 1 + 手持物 6。 */
+        private static final int MAX_ROUTES = 16;
+
+        private final RenderType[] from = new RenderType[MAX_ROUTES];
+        private final RenderType[] to = new RenderType[MAX_ROUTES];
+        private int routeCount;
         private MultiBufferSource.BufferSource real;
         private RenderType last;
 
         void begin(MultiBufferSource.BufferSource real) {
             this.real = real;
             this.last = null;
-            routes.clear();
+            routeCount = 0;
         }
 
-        void route(RenderType from, ResourceLocation texture) {
-            routes.put(from, RenderType.entityTranslucent(texture));
+        void route(RenderType fromType, ResourceLocation texture) {
+            if (routeCount >= MAX_ROUTES) {
+                return;
+            }
+            from[routeCount] = fromType;
+            to[routeCount] = translucent(texture);
+            routeCount++;
         }
 
         /** 图层最后一次真正拿到的渲染类型（供调用方 flush），没有则返回 null。 */
@@ -633,12 +747,24 @@ public final class ClientAfterimageRenderer {
 
         @Override
         public VertexConsumer getBuffer(RenderType type) {
-            RenderType to = routes.get(type);
-            if (to == null) {
+            // 先按引用比较：原版渲染类型按贴图缓存，同一帧反复请求到的是同一个对象，
+            // 可以避开 RenderType.hashCode()（它要拼接整段状态字符串）。未命中再按 equals 比较一次。
+            RenderType target = null;
+            for (int i = 0; i < routeCount && target == null; i++) {
+                if (from[i] == type) {
+                    target = to[i];
+                }
+            }
+            for (int i = 0; i < routeCount && target == null; i++) {
+                if (from[i].equals(type)) {
+                    target = to[i];
+                }
+            }
+            if (target == null) {
                 return NoopConsumer.INSTANCE;
             }
-            FADE.target = real.getBuffer(to);
-            last = to;
+            FADE.target = real.getBuffer(target);
+            last = target;
             return FADE;
         }
     }

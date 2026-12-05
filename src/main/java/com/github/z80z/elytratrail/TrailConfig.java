@@ -15,6 +15,10 @@ public final class TrailConfig {
         DUST, RAINBOW, FLAME, SOUL_FIRE, END_ROD, ENCHANT, SPARK, CHERRY
     }
 
+    public enum MonoStyle {
+        SILHOUETTE, SHADED
+    }
+
     public static final ForgeConfigSpec SERVER_SPEC;
     public static final ForgeConfigSpec CLIENT_SPEC;
 
@@ -33,7 +37,12 @@ public final class TrailConfig {
     public static final ForgeConfigSpec.BooleanValue AFTERIMAGES;
     public static final ForgeConfigSpec.IntValue AFTERIMAGE_INTERVAL;
     public static final ForgeConfigSpec.IntValue AFTERIMAGE_LIFETIME;
+    public static final ForgeConfigSpec.DoubleValue AFTERIMAGE_BACK_OFFSET;
+    public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_ROCKET_ONLY;
     public static final ForgeConfigSpec.IntValue AFTERIMAGE_HEIGHT;
+    public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_MONOCHROME;
+    public static final ForgeConfigSpec.IntValue AFTERIMAGE_COLOR;
+    public static final ForgeConfigSpec.EnumValue<MonoStyle> AFTERIMAGE_MONO_STYLE;
     public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_SELF;
     public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_OTHERS;
     public static final ForgeConfigSpec.BooleanValue AFTERIMAGE_ARMOR;
@@ -71,12 +80,22 @@ public final class TrailConfig {
         client.pop();
 
         client.push("afterimage");
-        AFTERIMAGE_INTERVAL = client.comment("Game ticks between two afterimages (20 ticks = 1 second)")
-                .defineInRange("intervalTicks", 10, 4, 40);
-        AFTERIMAGE_LIFETIME = client.comment("How long an afterimage stays before it has fully faded out")
+        AFTERIMAGE_INTERVAL = client.comment("Game ticks between two afterimages (20 ticks = 1 second; 1 tick = 0.05 s)")
+                .defineInRange("intervalTicks", 10, 1, 40);
+        AFTERIMAGE_LIFETIME = client.comment("How long an afterimage takes to fade out; very short intervals may shorten this to limit the number drawn")
                 .defineInRange("lifetimeTicks", 30, 10, 100);
+        AFTERIMAGE_BACK_OFFSET = client.comment("How far (in blocks) a new afterimage is shifted behind the player along their facing to reduce overlap")
+                .defineInRange("backOffsetBlocks", 2.0D, 0.0D, 6.0D);
+        AFTERIMAGE_ROCKET_ONLY = client.comment("Leave afterimages only while a firework boost is active")
+                .define("rocketOnly", false);
         AFTERIMAGE_HEIGHT = client.comment("Share of the body height drawn from the feet upwards (percent); its top fades out")
                 .defineInRange("bodyHeightPercent", 100, 33, 100);
+        AFTERIMAGE_MONOCHROME = client.comment("Draw afterimages in a single color instead of their real textures")
+                .define("monochrome", false);
+        AFTERIMAGE_COLOR = client.comment("RGB color of monochrome afterimages, written as a decimal integer (6737151 = #66CCFF)")
+                .defineInRange("color", 0x66CCFF, 0x000000, 0xFFFFFF);
+        AFTERIMAGE_MONO_STYLE = client.comment("SILHOUETTE: flat single color with lighting only; SHADED: also keeps the light and dark detail of the textures")
+                .defineEnum("monoStyle", MonoStyle.SHADED);
         AFTERIMAGE_SELF = client.define("showSelf", true);
         AFTERIMAGE_OTHERS = client.define("showOthers", true);
         AFTERIMAGE_ARMOR = client.define("showArmor", true);
