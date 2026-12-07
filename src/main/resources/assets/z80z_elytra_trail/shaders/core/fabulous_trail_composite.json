@@ -1,0 +1,21 @@
+{
+  "blend": {
+    "func": "add",
+    "srcrgb": "one",
+    "dstrgb": "1-srcalpha",
+    "srcalpha": "zero",
+    "dstalpha": "one"
+  },
+  "vertex": "z80z_elytra_trail:fabulous_trail_composite",
+  "fragment": "z80z_elytra_trail:fabulous_trail_composite",
+  "attributes": [],
+  "samplers": [
+    { "name": "TrailColor" }, { "name": "TrailDepth" },
+    { "name": "TranslucentColor" }, { "name": "TranslucentDepth" },
+    { "name": "ItemEntityColor" }, { "name": "ItemEntityDepth" },
+    { "name": "ParticlesColor" }, { "name": "ParticlesDepth" },
+    { "name": "WeatherColor" }, { "name": "WeatherDepth" },
+    { "name": "CloudsColor" }, { "name": "CloudsDepth" }
+  ],
+  "uniforms": []
+}

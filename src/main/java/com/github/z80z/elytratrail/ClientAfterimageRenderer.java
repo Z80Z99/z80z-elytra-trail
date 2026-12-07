@@ -2,7 +2,6 @@ package com.github.z80z.elytratrail;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
-import com.mojang.math.Axis;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.model.PlayerModel;
@@ -193,7 +192,7 @@ public final class ClientAfterimageRenderer {
                 player.yBodyRot, player.getXRot(), player.getFallFlyingTicks(),
                 player.isAutoSpinAttack(), player.isFullyFrozen(),
                 player.getViewVector(1.0F), player.getDeltaMovementLerped(1.0F),
-                player.elytraRotX, player.elytraRotY, player.elytraRotZ, wingOffsetY(player),
+                player.elytraRotX, player.elytraRotY, player.elytraRotZ, GlideModelTransforms.wingOffsetY(player),
                 slim, player.getSkinTextureLocation(), elytraTexture(player),
                 now));
         int max = (lifetime + interval - 1) / interval;
@@ -221,16 +220,11 @@ public final class ClientAfterimageRenderer {
         return model.isCustomRenderer() || stack.is(Items.TRIDENT);
     }
 
-    /** 复刻原版 ElytraModel.setupAnim 的翼根高度偏移（模型像素）：只有"没在飞且在潜行"时才把翅膀下移。 */
-    private static float wingOffsetY(AbstractClientPlayer player) {
-        return !player.isFallFlying() && player.isCrouching() ? 3.0F : 0.0F;
-    }
-
     /**
      * 给自有模型摆出玩家此刻的姿态。输入逐项等价于原版 PlayerRenderer.setModelProperties
      * 与 LivingEntityRenderer.render 在给定 partialTick 下喂给模型的值；tick 末尾调用时传 1。
      */
-    private static void pose(PlayerModel<AbstractClientPlayer> model, AbstractClientPlayer player, float partialTick) {
+    static void pose(PlayerModel<AbstractClientPlayer> model, AbstractClientPlayer player, float partialTick) {
         model.setAllVisible(true);
         model.hat.visible = player.isModelPartShown(PlayerModelPart.HAT);
         model.jacket.visible = player.isModelPartShown(PlayerModelPart.JACKET);
@@ -364,16 +358,14 @@ public final class ClientAfterimageRenderer {
 
         pose.pushPose();
         pose.translate(snapshot.x, snapshot.y, snapshot.z);
-        setupRotations(pose, snapshot.bodyYaw, snapshot.pitch, snapshot.fallFlyingTicks + 1.0F,
+        GlideModelTransforms.rotate(pose, snapshot.bodyYaw, snapshot.pitch, snapshot.fallFlyingTicks + 1.0F,
                 snapshot.bornTick + 1.0F, snapshot.autoSpin, snapshot.shaking,
                 snapshot.viewVector, snapshot.lerpedVelocity);
         // 身体局部坐标系取在原版翻转 / 缩放之前：这里脚在 y = 0、头顶 y = BODY_HEIGHT，坐标轴随滑翔姿态一起转。
         // （取在 translate 之后是 y 朝下的模型原始坐标，高度方向会反过来。）
         // 必须拷贝：last().pose() 返回的是活矩阵，后面的 scale / translate 会原地改写它。
         Matrix4f root = ROOT.set(pose.last().pose());
-        pose.scale(-1.0F, -1.0F, 1.0F);
-        pose.scale(0.9375F, 0.9375F, 0.9375F);
-        pose.translate(0.0F, -1.501F, 0.0F);
+        GlideModelTransforms.alignPlayer(pose);
 
         // 相机离躯干太近就不画：第一人称下刚留下的残影与相机重叠，画出来就是满屏贴脸的半透明身体
         alpha *= Mth.clamp((cameraDistance(root) - NEAR_FADE_START) / (NEAR_FADE_END - NEAR_FADE_START), 0.0F, 1.0F);
@@ -405,14 +397,9 @@ public final class ClientAfterimageRenderer {
         }
         if (optElytra && snapshot.elytraTexture != null) {
             pose.pushPose();
-            pose.translate(0.0F, 0.0F, 0.125F);
-            // 与原版 ElytraModel.setupAnim 末尾一致：右翼的 yRot / zRot 取左翼相反数，xRot 与高度偏移相同
-            leftWing.xRot = rightWing.xRot = snapshot.wingXRot;
-            leftWing.yRot = snapshot.wingYRot;
-            rightWing.yRot = -snapshot.wingYRot;
-            leftWing.zRot = snapshot.wingZRot;
-            rightWing.zRot = -snapshot.wingZRot;
-            leftWing.y = rightWing.y = snapshot.wingOffsetY;
+            GlideModelTransforms.alignElytra(pose);
+            GlideModelTransforms.setWings(leftWing, rightWing, snapshot.wingXRot, snapshot.wingYRot,
+                    snapshot.wingZRot, snapshot.wingOffsetY);
             RenderType wings = translucent(snapshot.elytraTexture);
             FADE.target = buffers.getBuffer(wings);
             rightWing.render(pose, FADE, light, OverlayTexture.NO_OVERLAY, 1.0F, 1.0F, 1.0F, 1.0F);
@@ -484,36 +471,6 @@ public final class ClientAfterimageRenderer {
                 ? Mth.clamp(-(NEAR_A.x * abx + NEAR_A.y * aby + NEAR_A.z * abz) / lengthSqr, 0.0F, 1.0F) : 0.0F;
         float cx = NEAR_A.x + abx * t, cy = NEAR_A.y + aby * t, cz = NEAR_A.z + abz * t;
         return Mth.sqrt(cx * cx + cy * cy + cz * cz);
-    }
-
-    /**
-     * 复刻原版 LivingEntityRenderer.setupRotations + PlayerRenderer.setupRotations 的滑翔分支：
-     * 先按身体朝向转身，再随滑翔时间前倾到水平，最后按转向侧倾。
-     * {@code glideTicks} 与 {@code tickAge} 已含 partialTick。
-     */
-    private static void setupRotations(PoseStack pose, float bodyYaw, float pitch, float glideTicks, float tickAge,
-                                       boolean autoSpin, boolean shaking, Vec3 view, Vec3 lerped) {
-        float yaw = bodyYaw;
-        if (shaking) {
-            yaw += Math.cos(tickAge * 3.25D) * Math.PI * 0.4D;
-        }
-        pose.mulPose(Axis.YP.rotationDegrees(180.0F - yaw));
-        if (autoSpin) {
-            pose.mulPose(Axis.XP.rotationDegrees(-90.0F - pitch));
-            pose.mulPose(Axis.YP.rotationDegrees(tickAge * -75.0F));
-        }
-        float progress = Mth.clamp(glideTicks * glideTicks / 100.0F, 0.0F, 1.0F);
-        if (!autoSpin) {
-            pose.mulPose(Axis.XP.rotationDegrees(progress * (-90.0F - pitch)));
-        }
-        double lerpedSqr = lerped.horizontalDistanceSqr();
-        double viewSqr = view.horizontalDistanceSqr();
-        if (lerpedSqr > 0.0D && viewSqr > 0.0D) {
-            double cosine = (lerped.x * view.x + lerped.z * view.z) / Math.sqrt(lerpedSqr * viewSqr);
-            double cross = lerped.x * view.z - lerped.z * view.x;
-            // 原版这里不夹取：直线飞行时浮点舍入会让 cosine 略大于 1，acos 得到 NaN，那一帧模型整个消失。
-            pose.mulPose(Axis.YP.rotation((float) (Math.signum(cross) * Math.acos(Mth.clamp(cosine, -1.0D, 1.0D)))));
-        }
     }
 
     /** 复刻原版 ElytraLayer.render 的贴图选择；未穿鞘翅返回 null。 */

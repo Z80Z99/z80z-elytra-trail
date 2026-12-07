@@ -2,9 +2,11 @@ package com.github.z80z.elytratrail;
 
 import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.narration.NarrationElementOutput;
+import net.minecraft.client.gui.navigation.CommonInputs;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
@@ -31,13 +33,13 @@ import java.util.function.Supplier;
  */
 public final class TrailConfigScreen extends Screen {
     private static final int OVERLAY = 0x9004090F;
-    private static final int PANEL_BG = 0xF20D1524;
-    private static final int PANEL_BORDER = 0xFF27496E;
-    private static final int ACCENT = 0xFF66CCFF;
+    static final int PANEL_BG = 0xF20D1524;
+    static final int PANEL_BORDER = 0xFF27496E;
+    static final int ACCENT = 0xFF66CCFF;
     private static final int ACCENT_SOFT = 0xFF9FDCFF;
     private static final int ACCENT_DARK = 0xFF2E7FB8;
     private static final int TEXT = 0xFFE9F3FC;
-    private static final int TEXT_DIM = 0xFF8FA6BF;
+    static final int TEXT_DIM = 0xFF8FA6BF;
     private static final int WARN = 0xFFFFB86B;
     private static final int ROW_HOVER = 0x12FFFFFF;
     private static final int SLOT_BG = 0xFF18263A;
@@ -51,8 +53,8 @@ public final class TrailConfigScreen extends Screen {
     private static final int DOT_COUNT = 26;
 
     /** 调色盘浮层：饱和度 / 明度面板 + 色相条 + 预设色。 */
-    private static final int PICKER_W = 190;
-    private static final int PICKER_H = 120;
+    static final int PICKER_W = 190;
+    static final int PICKER_H = 120;
     private static final int PICKER_SV_W = 132;
     private static final int PICKER_SV_H = 72;
     private static final int PICKER_HUE_W = 10;
@@ -64,11 +66,43 @@ public final class TrailConfigScreen extends Screen {
 
     private enum Tab { VISUALS, AFTERIMAGE, AUDIO, PERFORMANCE, ACTIVATION }
 
+    private static final ColorBinding TRAIL_PALETTE = new ColorBinding(
+            ClientTrailPaletteSync::pickerColor, color -> setClient(TrailConfig.TRAIL_COLOR, color),
+            ClientTrailPaletteSync::preview, ClientTrailPaletteSync::clearPreview);
+    private static final ColorBinding AFTERIMAGE_PALETTE = new ColorBinding(
+            TrailConfig.AFTERIMAGE_COLOR::get, color -> setClient(TrailConfig.AFTERIMAGE_COLOR, color), null, null);
+
+    /** 无独立预览通道时直接写给绑定目标（残影配置或渐变草稿）。 */
+    private record ColorBinding(IntSupplier getter, IntConsumer setter, IntConsumer preview, Runnable clearPreview) {
+        void drag(int color) {
+            (preview == null ? setter : preview).accept(color);
+        }
+
+        void finishDrag(int color) {
+            if (preview != null) {
+                commit(color);
+            }
+        }
+
+        void commit(int color) {
+            setter.accept(color);
+            cancelPreview();
+        }
+
+        void cancelPreview() {
+            if (clearPreview != null) {
+                clearPreview.run();
+            }
+        }
+    }
+
     private static final class Row {
         final Component label;
         final Component tip;
         final OptionWidget control;
         final Supplier<String> valueText;
+        Supplier<Component> status;
+        boolean labelAbove;
         int y;
 
         Row(Component label, Component tip, OptionWidget control, Supplier<String> valueText) {
@@ -82,19 +116,25 @@ public final class TrailConfigScreen extends Screen {
     private Tab tab = Tab.VISUALS;
     private final List<Row> rows = new ArrayList<>();
     private final List<TabButton> tabButtons = new ArrayList<>();
-    private final List<FooterButton> footerButtons = new ArrayList<>();
+    private final List<ActionButton> footerButtons = new ArrayList<>();
     private int panelX, panelY, panelW, panelH;
     private int contentX, contentRight, contentTop, contentBottom;
     private int scrollY, maxScroll;
     private boolean activationUnloaded;
     private boolean activationReadOnly;
 
-    /** 残影页里只在"单色残影"开启时可用的两行；不在残影页时为 null。 */
-    private Row colorRow, styleRow;
-    private boolean pickerOpen;
-    /** 调色盘里正在拖动的区域：0 无，1 饱和度 / 明度面板，2 色相条。 */
+    /** 只在“单色残影”开启时可用；不在残影页时为 null。 */
+    private Row monoColorRow, monoStyleRow;
+    private Row trailColorRow;
+    private ColorSwatch picker;
+    private ColorBinding pickerBinding;
+    private TrailGradientEditor gradientEditor;
+    private boolean paletteMouseDown;
+    /** 0 无，1 饱和度 / 明度面板，2 色相条。 */
     private int pickerDrag;
+    private int pickerRgb;
     private float pickerHue, pickerSaturation, pickerValue;
+    private float pickerScale;
     private int pickerX, pickerY;
 
     private final float[] dotSeedX = new float[DOT_COUNT];
@@ -120,12 +160,15 @@ public final class TrailConfigScreen extends Screen {
         }
     }
 
-    private static Component tr(String key, Object... args) {
+    static Component tr(String key, Object... args) {
         return Component.translatable("config.z80z_elytra_trail." + key, args);
     }
 
     @Override
     protected void init() {
+        closePalette();
+        setFocused(null);
+        setDragging(false);
         clearWidgets();
         rows.clear();
 
@@ -133,7 +176,8 @@ public final class TrailConfigScreen extends Screen {
         panelH = Math.min(height - 16, 300);
         panelX = (width - panelW) / 2;
         panelY = (height - panelH) / 2;
-        contentX = panelX + 108;
+        int tabWidth = Math.min(92, Math.max(46, panelW - 126));
+        contentX = panelX + tabWidth + 16;
         contentRight = panelX + panelW - 14;
         contentTop = panelY + 40;
         contentBottom = panelY + panelH - 30;
@@ -141,16 +185,21 @@ public final class TrailConfigScreen extends Screen {
 
         tabButtons.clear();
         Tab[] tabs = Tab.values();
+        int tabStep = Mth.clamp((panelH - 62) / tabs.length, 10, 21);
         for (int i = 0; i < tabs.length; i++) {
-            tabButtons.add(new TabButton(panelX + 8, panelY + 36 + i * 21, 92, 18, tabs[i]));
+            tabButtons.add(new TabButton(panelX + 8, panelY + 36 + i * tabStep, tabWidth, Math.min(18, tabStep), tabs[i]));
         }
         for (TabButton button : tabButtons) {
             addRenderableWidget(button);
         }
         footerButtons.clear();
-        footerButtons.add(new FooterButton(panelX + 12, panelY + panelH - 24, 78, 16, tr("reset"), false, this::resetAll));
-        footerButtons.add(new FooterButton(contentRight - 56, panelY + panelH - 24, 56, 16, tr("done"), true, this::onClose));
-        for (FooterButton button : footerButtons) {
+        int footerY = panelY + panelH - 24;
+        int doneX = contentRight - 56;
+        Component resetLabel = tr("reset");
+        int resetW = Math.min(Math.max(78, font.width(resetLabel) + 8), Math.max(1, doneX - panelX - 18));
+        footerButtons.add(new ActionButton(panelX + 12, footerY, resetW, 16, resetLabel, false, false, this::resetAll));
+        footerButtons.add(new ActionButton(doneX, footerY, 56, 16, tr("done"), true, false, this::onClose));
+        for (ActionButton button : footerButtons) {
             addRenderableWidget(button);
         }
 
@@ -166,14 +215,16 @@ public final class TrailConfigScreen extends Screen {
     }
 
     private void buildRows() {
+        closePalette();
         for (Row row : rows) {
+            clearRowFocus(row.control);
             removeWidget(row.control);
         }
         rows.clear();
         scrollY = 0;
-        colorRow = null;
-        styleRow = null;
-        closeColorPicker();
+        monoColorRow = null;
+        monoStyleRow = null;
+        trailColorRow = null;
 
         if (tab == Tab.ACTIVATION) {
             activationUnloaded = !TrailConfig.SERVER_SPEC.isLoaded();
@@ -195,21 +246,41 @@ public final class TrailConfigScreen extends Screen {
     }
 
     private void buildVisualRows() {
-        List<TrailConfig.TrailShape> shapes = List.of(TrailConfig.TrailShape.STREAMER,
-                TrailConfig.TrailShape.WING_TIPS, TrailConfig.TrailShape.BOTH);
-        List<Component> shapeLabels = List.of(tr("enum.shape.streamer"), tr("enum.shape.wing_tips"), tr("enum.shape.both"));
+        List<TrailConfig.TrailShape> shapes = List.of(TrailConfig.TrailShape.values());
+        List<Component> shapeLabels = shapes.stream()
+                .map(shape -> tr("enum.shape." + shape.name().toLowerCase(Locale.ROOT)))
+                .toList();
         addRow(tr("opt.shape.name"), tr("opt.shape.tip"),
                 new CycleControl(cycleX(), 0, 116, shapeLabels,
                         () -> shapes.indexOf(TrailConfig.TRAIL_SHAPE.get()),
                         index -> setClient(TrailConfig.TRAIL_SHAPE, shapes.get(index))), null);
-        List<TrailConfig.TrailStyle> styles = List.of(TrailConfig.TrailStyle.values());
+        List<TrailConfig.TrailStyle> styles = List.of(TrailConfig.TrailStyle.RIBBON, TrailConfig.TrailStyle.ION_PULSE,
+                TrailConfig.TrailStyle.STARDUST, TrailConfig.TrailStyle.MOMENTUM);
         List<Component> styleLabels = styles.stream()
                 .map(style -> tr("enum.style." + style.name().toLowerCase(Locale.ROOT)))
                 .toList();
         addRow(tr("opt.style.name"), tr("opt.style.tip"),
                 new CycleControl(cycleX(), 0, 116, styleLabels,
-                        () -> styles.indexOf(TrailConfig.TRAIL_STYLE.get()),
+                        () -> styles.indexOf(TrailConfig.TRAIL_STYLE.get().visualStyle()),
                         index -> setClient(TrailConfig.TRAIL_STYLE, styles.get(index))), null);
+        List<TrailConfig.TrailColorMode> colorModes = List.of(TrailConfig.TrailColorMode.DYE,
+                TrailConfig.TrailColorMode.SOLID, TrailConfig.TrailColorMode.GRADIENT);
+        List<Component> colorModeLabels = colorModes.stream()
+                .map(mode -> tr("enum.trail_color_mode." + mode.name().toLowerCase(Locale.ROOT)))
+                .toList();
+        addRow(tr("opt.trail_color_mode.name"), tr("opt.trail_color_mode.tip"),
+                new CycleControl(cycleX(), 0, 116, colorModeLabels,
+                        () -> colorModes.indexOf(TrailConfig.effectiveColorMode()),
+                        index -> setTrailColorMode(colorModes.get(index))), null);
+        trailColorRow = addRow(tr("opt.trail_color.name"), null, new TrailColorControl(cycleX()), null);
+        updateTrailColorRow();
+        addRow(tr("opt.sync_trail_color.name"), tr("opt.sync_trail_color.tip"),
+                new PillToggle(toggleX(), 0, TrailConfig.SYNC_TRAIL_COLOR::get,
+                        value -> setClient(TrailConfig.SYNC_TRAIL_COLOR, value)), null)
+                .status = () -> ClientTrailPaletteSync.isSyncAvailable() ? null : tr("opt.sync_trail_color.local_only");
+        addPercentRow("opt.trail_length", TrailConfig.TRAIL_LENGTH, 25, 200);
+        addPercentRow("opt.trail_opacity", TrailConfig.TRAIL_OPACITY, 0, 100);
+        addPercentRow("opt.trail_brightness", TrailConfig.TRAIL_BRIGHTNESS, 0, 200);
         addRow(tr("opt.stardust.name"), tr("opt.stardust.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.STARDUST::get,
                         value -> setClient(TrailConfig.STARDUST, value)), null);
@@ -220,6 +291,13 @@ public final class TrailConfigScreen extends Screen {
         addRow(tr("opt.water_drops.name"), tr("opt.water_drops.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.WATER_DROPS::get,
                         value -> setClient(TrailConfig.WATER_DROPS, value)), null);
+    }
+
+    private void addPercentRow(String key, ForgeConfigSpec.IntValue config, int min, int max) {
+        addRow(tr(key + ".name"), tr(key + ".tip"),
+                new AccentSlider(sliderX(), 0, SLIDER_W, min, max, 1.0D,
+                        config::get, value -> setClient(config, (int) Math.round(value))),
+                () -> config.get() + "%");
     }
 
     private void buildAfterimageRows() {
@@ -253,13 +331,15 @@ public final class TrailConfigScreen extends Screen {
                         value -> setClient(TrailConfig.AFTERIMAGE_HEIGHT, (int) Math.round(value))),
                 () -> TrailConfig.AFTERIMAGE_HEIGHT.get() + "%");
         addRow(tr("opt.afterimage_monochrome.name"), tr("opt.afterimage_monochrome.tip"),
-                new PillToggle(toggleX(), 0, TrailConfig.AFTERIMAGE_MONOCHROME::get,
-                        value -> setClient(TrailConfig.AFTERIMAGE_MONOCHROME, value)), null);
-        colorRow = addRow(tr("opt.afterimage_color.name"), tr("opt.afterimage_color.tip"),
-                new ColorSwatch(cycleX(), 0, 116), null);
+                new PillToggle(toggleX(), 0, TrailConfig.AFTERIMAGE_MONOCHROME::get, value -> {
+                    setClient(TrailConfig.AFTERIMAGE_MONOCHROME, value);
+                    updateMonoRows();
+                }), null);
+        monoColorRow = addRow(tr("opt.afterimage_color.name"), tr("opt.afterimage_color.tip"),
+                new ColorSwatch(cycleX(), 0, 116, AFTERIMAGE_PALETTE, () -> false), null);
         List<TrailConfig.MonoStyle> monoStyles = List.of(TrailConfig.MonoStyle.SILHOUETTE, TrailConfig.MonoStyle.SHADED);
         List<Component> monoStyleLabels = List.of(tr("enum.mono_style.silhouette"), tr("enum.mono_style.shaded"));
-        styleRow = addRow(tr("opt.afterimage_mono_style.name"), tr("opt.afterimage_mono_style.tip"),
+        monoStyleRow = addRow(tr("opt.afterimage_mono_style.name"), tr("opt.afterimage_mono_style.tip"),
                 new CycleControl(cycleX(), 0, 116, monoStyleLabels,
                         () -> monoStyles.indexOf(TrailConfig.AFTERIMAGE_MONO_STYLE.get()),
                         index -> setClient(TrailConfig.AFTERIMAGE_MONO_STYLE, monoStyles.get(index))), null);
@@ -300,6 +380,10 @@ public final class TrailConfigScreen extends Screen {
         addRow(tr("opt.wind_sound.name"), tr("opt.wind_sound.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.WIND_SOUND::get,
                         value -> setClient(TrailConfig.WIND_SOUND, value)), null);
+        addRow(tr("opt.wind_volume.name"), tr("opt.wind_volume.tip"),
+                new AccentSlider(sliderX(), 0, SLIDER_W, 0.0D, 100.0D, 1.0D,
+                        () -> TrailConfig.WIND_VOLUME.get(), value -> setClient(TrailConfig.WIND_VOLUME, (int) Math.round(value))),
+                () -> TrailConfig.WIND_VOLUME.get() + "%");
         addRow(tr("opt.rocket_sound.name"), tr("opt.rocket_sound.tip"),
                 new PillToggle(toggleX(), 0, TrailConfig.ROCKET_SOUND::get,
                         value -> setClient(TrailConfig.ROCKET_SOUND, value)), null);
@@ -359,7 +443,15 @@ public final class TrailConfigScreen extends Screen {
     }
 
     private Row addRow(Component label, Component tip, OptionWidget control, Supplier<String> valueText) {
+        if (control.getX() < contentX) {
+            control.setWidth(Math.max(1, control.getWidth() - (contentX - control.getX())));
+            control.setX(contentX);
+        }
+        if (control.getMessage().getString().isEmpty()) {
+            control.setMessage(label);
+        }
         Row row = new Row(label, tip, control, valueText);
+        row.labelAbove = contentX + font.width(label) + 6 > control.getX();
         rows.add(row);
         addRenderableWidget(control);
         return row;
@@ -381,7 +473,12 @@ public final class TrailConfigScreen extends Screen {
         int y = contentTop + noteOffset() - scrollY;
         for (Row row : rows) {
             row.y = y;
-            row.control.setY(y + 6);
+            int controlY = y + (row.labelAbove ? 11 : 6);
+            row.control.setY(controlY);
+            row.control.visible = controlY + row.control.getHeight() > contentTop && controlY < contentBottom;
+            if (!row.control.visible) {
+                clearRowFocus(row.control);
+            }
             y += ROW_HEIGHT;
         }
         int contentHeight = noteOffset() + rows.size() * ROW_HEIGHT;
@@ -390,6 +487,13 @@ public final class TrailConfigScreen extends Screen {
             contentHeight += 2 + font.split(note, contentRight - contentX).size() * 10;
         }
         maxScroll = Math.max(0, contentTop + contentHeight - contentBottom);
+    }
+
+    private void clearRowFocus(OptionWidget control) {
+        if (getFocused() == control) {
+            setFocused(null);
+            setDragging(false);
+        }
     }
 
     private int noteOffset() {
@@ -417,9 +521,42 @@ public final class TrailConfigScreen extends Screen {
         return true;
     }
 
+    private void setTrailColorMode(TrailConfig.TrailColorMode mode) {
+        // 首次使用单色时取当前显示色；已经保存的颜色从不被切换方案覆盖。
+        if (mode == TrailConfig.TrailColorMode.SOLID && TrailConfig.TRAIL_COLOR.get() < 0) {
+            setClient(TrailConfig.TRAIL_COLOR, ClientTrailPaletteSync.pickerColor() & 0xFFFFFF);
+        }
+        setClient(TrailConfig.TRAIL_COLOR_MODE, mode);
+        updateTrailColorRow();
+    }
+
+    private void updateTrailColorRow() {
+        if (trailColorRow == null) {
+            return;
+        }
+        TrailConfig.TrailColorMode mode = TrailConfig.effectiveColorMode();
+        if ((gradientEditor != null && mode != TrailConfig.TrailColorMode.GRADIENT)
+                || (picker == trailColorRow.control && mode != TrailConfig.TrailColorMode.SOLID)) {
+            closePalette();
+        }
+        trailColorRow.control.active = mode != TrailConfig.TrailColorMode.DYE;
+        if (!trailColorRow.control.active) {
+            clearRowFocus(trailColorRow.control);
+        }
+    }
+
     private void resetAll() {
+        closePalette();
         setClient(TrailConfig.TRAIL_SHAPE, TrailConfig.TRAIL_SHAPE.getDefault());
         setClient(TrailConfig.TRAIL_STYLE, TrailConfig.TRAIL_STYLE.getDefault());
+        setClient(TrailConfig.TRAIL_COLOR_MODE, TrailConfig.TRAIL_COLOR_MODE.getDefault());
+        setClient(TrailConfig.TRAIL_COLOR, TrailConfig.TRAIL_COLOR.getDefault());
+        setClient(TrailConfig.TRAIL_GRADIENT, TrailConfig.TRAIL_GRADIENT.getDefault());
+        updateTrailColorRow();
+        setClient(TrailConfig.SYNC_TRAIL_COLOR, TrailConfig.SYNC_TRAIL_COLOR.getDefault());
+        setClient(TrailConfig.TRAIL_LENGTH, TrailConfig.TRAIL_LENGTH.getDefault());
+        setClient(TrailConfig.TRAIL_OPACITY, TrailConfig.TRAIL_OPACITY.getDefault());
+        setClient(TrailConfig.TRAIL_BRIGHTNESS, TrailConfig.TRAIL_BRIGHTNESS.getDefault());
         setClient(TrailConfig.STARDUST, TrailConfig.STARDUST.getDefault());
         setClient(TrailConfig.STARDUST_DENSITY, TrailConfig.STARDUST_DENSITY.getDefault());
         setClient(TrailConfig.WATER_DROPS, TrailConfig.WATER_DROPS.getDefault());
@@ -438,6 +575,7 @@ public final class TrailConfigScreen extends Screen {
         setClient(TrailConfig.AFTERIMAGE_ELYTRA, TrailConfig.AFTERIMAGE_ELYTRA.getDefault());
         setClient(TrailConfig.AFTERIMAGE_HELD_ITEMS, TrailConfig.AFTERIMAGE_HELD_ITEMS.getDefault());
         setClient(TrailConfig.WIND_SOUND, TrailConfig.WIND_SOUND.getDefault());
+        setClient(TrailConfig.WIND_VOLUME, TrailConfig.WIND_VOLUME.getDefault());
         setClient(TrailConfig.ROCKET_SOUND, TrailConfig.ROCKET_SOUND.getDefault());
         setClient(TrailConfig.SMART_LOAD_SHEDDING, TrailConfig.SMART_LOAD_SHEDDING.getDefault());
         setClient(TrailConfig.PARTICLE_LIMIT, TrailConfig.PARTICLE_LIMIT.getDefault());
@@ -454,12 +592,19 @@ public final class TrailConfigScreen extends Screen {
 
     @Override
     public void onClose() {
+        closePalette();
         this.minecraft.setScreen(parent);
     }
 
     @Override
+    public void removed() {
+        closePalette();
+        super.removed();
+    }
+
+    @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
-        if (pickerOpen) {
+        if (pickerBinding != null) {
             return true;
         }
         if (maxScroll > 0 && mouseX >= contentX - 6 && mouseX <= contentRight
@@ -497,74 +642,140 @@ public final class TrailConfigScreen extends Screen {
                 renderLines(graphics, tr("note.activation.mp"), WARN, contentTop + 2);
             }
             updateMonoRows();
+            updateTrailColorRow();
             renderRows(graphics, mouseX, mouseY, partialTick);
             renderTabNote(graphics);
         }
         graphics.disableScissor();
 
         renderScrollbar(graphics);
-        for (FooterButton button : footerButtons) {
+        for (ActionButton button : footerButtons) {
             button.render(graphics, mouseX, mouseY, partialTick);
         }
 
-        if (pickerOpen) {
-            graphics.pose().pushPose();
-            graphics.pose().translate(0.0F, 0.0F, 200.0F);
-            renderColorPicker(graphics);
-            graphics.pose().popPose();
+        if (pickerBinding != null) {
+            renderPalette(graphics, mouseX, mouseY);
         } else {
             renderTooltip(graphics, mouseX, mouseY);
         }
     }
 
-    /** "残影颜色"与"单色细节"两行只在单色残影开启时可用。 */
+    private void renderPalette(GuiGraphics graphics, int mouseX, int mouseY) {
+        if (pickerDrag == 0) {
+            int color = pickerBinding.getter().getAsInt() & 0xFFFFFF;
+            if (color != pickerRgb) {
+                setPickerColor(color);
+            }
+        }
+        if (gradientEditor != null) {
+            graphics.fill(0, 0, width, height, 100, OVERLAY);
+        }
+        graphics.pose().pushPose();
+        graphics.pose().translate(pickerX, pickerY, 200.0F);
+        graphics.pose().scale(pickerScale, pickerScale, 1.0F);
+        if (gradientEditor != null) {
+            gradientEditor.render(graphics, font, popupLocalX(mouseX), popupLocalY(mouseY));
+            graphics.pose().translate(TrailGradientEditor.PICKER_X, TrailGradientEditor.PICKER_Y, 0.0F);
+        }
+        renderColorPicker(graphics);
+        graphics.pose().popPose();
+    }
+
+    /** “残影颜色”与“单色细节”两行只在单色残影开启时可用。 */
     private void updateMonoRows() {
-        if (colorRow != null && styleRow != null) {
+        if (monoColorRow != null) {
             boolean mono = TrailConfig.AFTERIMAGE_MONOCHROME.get();
-            colorRow.control.active = mono;
-            styleRow.control.active = mono;
+            monoColorRow.control.active = mono;
+            monoStyleRow.control.active = mono;
             if (!mono) {
-                closeColorPicker();
+                if (picker == monoColorRow.control) {
+                    closePalette();
+                }
+                clearRowFocus(monoColorRow.control);
+                clearRowFocus(monoStyleRow.control);
             }
         }
     }
 
-    private void closeColorPicker() {
-        pickerOpen = false;
+    private void closePalette() {
+        if (pickerBinding == null) {
+            return;
+        }
+        pickerBinding.cancelPreview();
+        if (gradientEditor != null) {
+            ClientTrailPaletteSync.clearGradientPreview();
+            gradientEditor = null;
+        }
+        pickerBinding = null;
+        picker = null;
         pickerDrag = 0;
+        setDragging(false);
     }
 
-    private void openColorPicker() {
-        setPickerColor(TrailConfig.AFTERIMAGE_COLOR.get());
-        // 上下都放不下时略微滚动，让浮层能完整落在这一行下方
-        if (colorRow.y + ROW_HEIGHT + PICKER_H > contentBottom && colorRow.y - PICKER_H - 2 < contentTop) {
-            scrollY = Mth.clamp(scrollY + colorRow.y - contentTop - 4, 0, maxScroll);
-            layoutRows();
-        }
+    private void openColorPicker(ColorSwatch swatch) {
+        closePalette();
+        picker = swatch;
+        pickerBinding = swatch.binding;
+        setPickerColor(pickerBinding.getter().getAsInt());
         layoutColorPicker();
-        pickerOpen = true;
+    }
+
+    private void openGradientEditor() {
+        closePalette();
+        TrailGradient gradient;
+        try {
+            gradient = TrailGradient.parse(TrailConfig.TRAIL_GRADIENT.get());
+        } catch (IllegalArgumentException ignored) {
+            gradient = TrailGradient.parse(TrailGradient.DEFAULT_CONFIG);
+        }
+        gradientEditor = new TrailGradientEditor(gradient, ClientTrailPaletteSync::previewGradient);
+        pickerBinding = new ColorBinding(gradientEditor::selectedColor, gradientEditor::setSelectedColor, null, null);
+        setPickerColor(pickerBinding.getter().getAsInt());
+        pickerScale = popupScale(TrailGradientEditor.WIDTH, TrailGradientEditor.HEIGHT);
+        pickerX = (width - Mth.ceil(TrailGradientEditor.WIDTH * pickerScale)) / 2;
+        pickerY = (height - Mth.ceil(TrailGradientEditor.HEIGHT * pickerScale)) / 2;
     }
 
     private void setPickerColor(int color) {
-        float[] hsv = rgbToHsv(color);
+        pickerRgb = color & 0xFFFFFF;
+        float[] hsv = rgbToHsv(pickerRgb);
         pickerHue = hsv[0];
         pickerSaturation = hsv[1];
         pickerValue = hsv[2];
     }
 
-    /** 浮层优先贴在颜色行下方，放不下再放上方；小窗口里至少确保整个浮层可操作。 */
+    private float popupScale(int popupW, int popupH) {
+        return Math.min(1.0F, Math.min(Math.max(1, width - 8) / (float) popupW,
+                Math.max(1, height - 8) / (float) popupH));
+    }
+
+    private double popupLocalX(double x) {
+        return (x - pickerX) / pickerScale;
+    }
+
+    private double popupLocalY(double y) {
+        return (y - pickerY) / pickerScale;
+    }
+
+    private int pickerOffsetX() {
+        return gradientEditor == null ? 0 : TrailGradientEditor.PICKER_X;
+    }
+
+    private int pickerOffsetY() {
+        return gradientEditor == null ? 0 : TrailGradientEditor.PICKER_Y;
+    }
+
+    /** 优先贴在色块下方，其次在上方；空间不足时允许覆盖列表，但不溢出窗口。 */
     private void layoutColorPicker() {
-        pickerX = Mth.clamp(contentRight - PICKER_W, 4, Math.max(4, width - PICKER_W - 4));
-        int below = colorRow.y + ROW_HEIGHT;
-        int above = colorRow.y - PICKER_H - 2;
-        if (below + PICKER_H <= contentBottom) {
-            pickerY = below;
-        } else if (above >= contentTop) {
-            pickerY = above;
-        } else {
-            pickerY = Mth.clamp(below, contentTop, Math.max(contentTop, contentBottom - PICKER_H));
-        }
-        pickerY = Mth.clamp(pickerY, 4, Math.max(4, height - PICKER_H - 4));
+        pickerScale = popupScale(PICKER_W, PICKER_H);
+        int popupW = Mth.ceil(PICKER_W * pickerScale);
+        int popupH = Mth.ceil(PICKER_H * pickerScale);
+        pickerX = Mth.clamp(contentRight - popupW, 4, Math.max(4, width - popupW - 4));
+        int below = picker.getY() + picker.getHeight() + 4;
+        int above = picker.getY() - popupH - 4;
+        int y = below + popupH <= contentBottom ? below : above >= contentTop ? above
+                : Math.max(contentTop, contentBottom - popupH);
+        pickerY = Mth.clamp(y, 4, Math.max(4, height - popupH - 4));
     }
 
     private static float[] rgbToHsv(int color) {
@@ -583,18 +794,18 @@ public final class TrailConfigScreen extends Screen {
         return new float[]{h / 6.0F, max <= 1.0E-6F ? 0.0F : delta / max, max};
     }
 
-    /** 命中测试：返回鼠标落在调色盘的哪个区域（含义同 pickerDrag），预设色直接换算成下标 + 10。 */
-    private int pickerHit(double mouseX, double mouseY) {
-        int svX = pickerX + 8, svY = pickerY + 8;
-        if (mouseX >= svX - 2 && mouseX < svX + PICKER_SV_W + 2 && mouseY >= svY - 2 && mouseY < svY + PICKER_SV_H + 2) {
+    /** 使用浮层局部坐标：1、2 对应拖动区，预设色返回下标 + 10。 */
+    private int pickerHit(double x, double y) {
+        int svX = 8, svY = 8;
+        if (x >= svX - 2 && x < svX + PICKER_SV_W + 2 && y >= svY - 2 && y < svY + PICKER_SV_H + 2) {
             return 1;
         }
-        int hueX = pickerX + 148, hueY = pickerY + 8;
-        if (mouseX >= hueX - 2 && mouseX < hueX + PICKER_HUE_W + 2 && mouseY >= hueY - 2 && mouseY < hueY + PICKER_SV_H + 2) {
+        int hueX = 148, hueY = 8;
+        if (x >= hueX - 2 && x < hueX + PICKER_HUE_W + 2 && y >= hueY - 2 && y < hueY + PICKER_SV_H + 2) {
             return 2;
         }
-        if (mouseY >= pickerY + PRESET_Y - 2 && mouseY < pickerY + PRESET_Y + 14) {
-            int index = (int) Math.floor((mouseX - (pickerX + 8) + 2.0D) / PRESET_STEP);
+        if (y >= PRESET_Y - 2 && y < PRESET_Y + 14) {
+            int index = (int) Math.floor((x - 6) / PRESET_STEP);
             if (index >= 0 && index < COLOR_PRESETS.length) {
                 return 10 + index;
             }
@@ -602,24 +813,23 @@ public final class TrailConfigScreen extends Screen {
         return 0;
     }
 
-    private void applyColorPicker(double mouseX, double mouseY) {
+    private void applyColorPicker(double x, double y) {
         if (pickerDrag == 1) {
-            pickerSaturation = Mth.clamp(((float) mouseX - (pickerX + 8)) / (PICKER_SV_W - 1), 0.0F, 1.0F);
-            pickerValue = 1.0F - Mth.clamp(((float) mouseY - (pickerY + 8)) / (PICKER_SV_H - 1), 0.0F, 1.0F);
+            pickerSaturation = Mth.clamp(((float) x - 8) / (PICKER_SV_W - 1), 0.0F, 1.0F);
+            pickerValue = 1.0F - Mth.clamp(((float) y - 8) / (PICKER_SV_H - 1), 0.0F, 1.0F);
         } else {
-            pickerHue = Mth.clamp(((float) mouseY - (pickerY + 8)) / (PICKER_SV_H - 1), 0.0F, 1.0F);
+            pickerHue = Mth.clamp(((float) y - 8) / (PICKER_SV_H - 1), 0.0F, 1.0F);
         }
-        setClient(TrailConfig.AFTERIMAGE_COLOR, Mth.hsvToRgb(pickerHue % 1.0F, pickerSaturation, pickerValue));
+        pickerRgb = Mth.hsvToRgb(pickerHue % 1.0F, pickerSaturation, pickerValue);
+        pickerBinding.drag(pickerRgb);
     }
 
     private void renderColorPicker(GuiGraphics graphics) {
-        layoutColorPicker();
-        int x = pickerX, y = pickerY;
-        graphics.fill(x, y, x + PICKER_W, y + PICKER_H, PANEL_BORDER);
-        graphics.fill(x + 1, y + 1, x + PICKER_W - 1, y + PICKER_H - 1, PANEL_BG);
+        graphics.fill(0, 0, PICKER_W, PICKER_H, PANEL_BORDER);
+        graphics.fill(1, 1, PICKER_W - 1, PICKER_H - 1, PANEL_BG);
 
-        // 饱和度 / 明度面板：每列一条从"纯色"到黑的竖向渐变
-        int svX = x + 8, svY = y + 8;
+        // 饱和度 / 明度面板：每列一条从“纯色”到黑的竖向渐变
+        int svX = 8, svY = 8;
         float hue = pickerHue % 1.0F;
         for (int i = 0; i < PICKER_SV_W; i++) {
             int top = 0xFF000000 | Mth.hsvToRgb(hue, i / (float) (PICKER_SV_W - 1), 1.0F);
@@ -631,7 +841,7 @@ public final class TrailConfigScreen extends Screen {
         graphics.fill(cursorX - 1, cursorY - 1, cursorX + 2, cursorY + 2, 0xFFFFFFFF);
 
         // 色相条：六段渐变
-        int hueX = x + 148, hueY = y + 8;
+        int hueX = 148, hueY = 8;
         for (int i = 0; i < 6; i++) {
             int from = 0xFF000000 | Mth.hsvToRgb(i / 6.0F, 1.0F, 1.0F);
             int to = 0xFF000000 | Mth.hsvToRgb((i + 1) % 6 / 6.0F, 1.0F, 1.0F);
@@ -642,44 +852,72 @@ public final class TrailConfigScreen extends Screen {
         graphics.fill(hueX - 2, hueMarkY, hueX, hueMarkY + 1, 0xFFFFFFFF);
         graphics.fill(hueX + PICKER_HUE_W, hueMarkY, hueX + PICKER_HUE_W + 2, hueMarkY + 1, 0xFFFFFFFF);
 
-        int color = TrailConfig.AFTERIMAGE_COLOR.get() & 0xFFFFFF;
+        int color = pickerRgb;
         for (int i = 0; i < COLOR_PRESETS.length; i++) {
-            int chipX = x + 8 + i * PRESET_STEP, chipY = y + PRESET_Y;
+            int chipX = 8 + i * PRESET_STEP, chipY = PRESET_Y;
             graphics.fill(chipX, chipY, chipX + 12, chipY + 12, COLOR_PRESETS[i] == color ? ACCENT : TEXT_DIM);
             graphics.fill(chipX + 1, chipY + 1, chipX + 11, chipY + 11, 0xFF000000 | COLOR_PRESETS[i]);
         }
         String text = hex(color) + "   RGB " + ((color >> 16) & 255) + " " + ((color >> 8) & 255) + " " + (color & 255);
-        graphics.drawString(font, text, x + 8, y + PICKER_H - 15, TEXT);
+        graphics.drawString(font, text, 8, PICKER_H - 15, TEXT);
     }
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        if (pickerOpen) {
+        if (pickerBinding == null) {
+            boolean handled = super.mouseClicked(mouseX, mouseY, button);
             if (button == 0) {
-                layoutColorPicker();
-                int hit = pickerHit(mouseX, mouseY);
-                if (hit == 1 || hit == 2) {
-                    pickerDrag = hit;
-                    applyColorPicker(mouseX, mouseY);
-                } else if (hit >= 10) {
-                    int color = COLOR_PRESETS[hit - 10];
-                    setClient(TrailConfig.AFTERIMAGE_COLOR, color);
-                    setPickerColor(color);
-                } else if (mouseX < pickerX || mouseX >= pickerX + PICKER_W
-                        || mouseY < pickerY || mouseY >= pickerY + PICKER_H) {
-                    closeColorPicker();
-                }
+                paletteMouseDown = pickerBinding != null;
             }
-            return true;
+            return handled;
         }
-        return super.mouseClicked(mouseX, mouseY, button);
+        if (button == 0) {
+            paletteMouseDown = true;
+            if (!cancelUnfocusedPreview()) {
+                clickPalette(popupLocalX(mouseX), popupLocalY(mouseY));
+            }
+        }
+        return true;
+    }
+
+    private void clickPalette(double x, double y) {
+        if (gradientEditor == null && (x < 0 || x >= PICKER_W || y < 0 || y >= PICKER_H)) {
+            closePalette();
+            return;
+        }
+        double hsvX = x - pickerOffsetX(), hsvY = y - pickerOffsetY();
+        int hit = pickerHit(hsvX, hsvY);
+        if (hit == 1 || hit == 2) {
+            pickerDrag = hit;
+            applyColorPicker(hsvX, hsvY);
+        } else if (hit >= 10) {
+            int color = COLOR_PRESETS[hit - 10];
+            setPickerColor(color);
+            pickerBinding.commit(color);
+        } else if (gradientEditor != null) {
+            switch (gradientEditor.click(x, y)) {
+                case APPLY -> {
+                    // 配置自动保存；同步逻辑只读取这个已提交值，不读取草稿。
+                    setClient(TrailConfig.TRAIL_GRADIENT, gradientEditor.draft().encode());
+                    closePalette();
+                }
+                case CANCEL -> closePalette();
+                case SELECTED -> setPickerColor(gradientEditor.selectedColor());
+                case NONE -> { }
+            }
+        }
     }
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double dragX, double dragY) {
-        if (pickerOpen) {
-            if (button == 0 && pickerDrag != 0) {
-                applyColorPicker(mouseX, mouseY);
+        if (pickerBinding != null || (button == 0 && paletteMouseDown)) {
+            if (button == 0 && pickerBinding != null && !cancelUnfocusedPreview()) {
+                double x = popupLocalX(mouseX);
+                if (pickerDrag != 0) {
+                    applyColorPicker(x - pickerOffsetX(), popupLocalY(mouseY) - pickerOffsetY());
+                } else if (gradientEditor != null) {
+                    gradientEditor.drag(x);
+                }
             }
             return true;
         }
@@ -687,10 +925,35 @@ public final class TrailConfigScreen extends Screen {
     }
 
     @Override
+    public void tick() {
+        cancelUnfocusedPreview();
+    }
+
+    /** 窗口失焦不会提交草稿，也不算主动松开单色预览。 */
+    private boolean cancelUnfocusedPreview() {
+        if (pickerBinding != null && !minecraft.isWindowActive()
+                && (gradientEditor != null || (pickerDrag != 0 && pickerBinding.preview() != null))) {
+            closePalette();
+            return true;
+        }
+        return false;
+    }
+
+    @Override
     public boolean mouseReleased(double mouseX, double mouseY, int button) {
-        if (pickerOpen) {
+        // 关闭弹层的点击和抬手属于同一手势，不能再交给底层控件。
+        if (pickerBinding != null || (button == 0 && paletteMouseDown)) {
             if (button == 0) {
-                pickerDrag = 0;
+                paletteMouseDown = false;
+                if (pickerBinding != null && !cancelUnfocusedPreview()) {
+                    if (pickerDrag != 0) {
+                        pickerDrag = 0;
+                        pickerBinding.finishDrag(pickerRgb);
+                    }
+                    if (gradientEditor != null) {
+                        gradientEditor.release();
+                    }
+                }
                 setDragging(false);
             }
             return true;
@@ -700,9 +963,9 @@ public final class TrailConfigScreen extends Screen {
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
-        if (pickerOpen) {
+        if (pickerBinding != null) {
             if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
-                closeColorPicker();
+                closePalette();
             }
             return true;
         }
@@ -752,14 +1015,24 @@ public final class TrailConfigScreen extends Screen {
                 continue;
             }
             row.control.render(graphics, mouseX, mouseY, partialTick);
-            int labelY = row.y + 8;
-            graphics.drawString(font, row.label, contentX, labelY, row.control.active ? TEXT : TEXT_DIM);
+            Component status = row.status == null ? null : row.status.get();
+            int labelY = row.y + (row.labelAbove ? 0 : status != null ? 3 : 8);
+            int sideWidth = row.control.getX() - contentX - 6;
+            int labelWidth = row.labelAbove ? contentRight - contentX : sideWidth;
+            graphics.drawString(font, fit(row.label, labelWidth), contentX, labelY, row.control.active ? TEXT : TEXT_DIM);
+            if (status != null) {
+                graphics.drawString(font, fit(status, sideWidth), contentX, row.y + 14, TEXT_DIM);
+            }
             if (row.valueText != null) {
                 String value = row.valueText.get();
-                graphics.drawString(font, value, contentRight - font.width(value), labelY,
+                graphics.drawString(font, value, contentRight - font.width(value), row.control.getY() + 2,
                         row.control.active ? ACCENT_SOFT : TEXT_DIM);
             }
         }
+    }
+
+    private String fit(Component text, int maxWidth) {
+        return font.plainSubstrByWidth(text.getString(), Math.max(0, maxWidth));
     }
 
     private void renderTabNote(GuiGraphics graphics) {
@@ -813,8 +1086,18 @@ public final class TrailConfigScreen extends Screen {
 
     private void renderTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
         Row hovered = hoveredRow(mouseX, mouseY);
-        if (hovered != null && hovered.tip != null) {
-            graphics.renderTooltip(font, font.split(hovered.tip, 220), mouseX, mouseY);
+        if (hovered == null) {
+            return;
+        }
+        Component tip = hovered == trailColorRow ? switch (TrailConfig.effectiveColorMode()) {
+            case DYE -> tr("opt.trail_color.dye_tip");
+            case SOLID -> tr("opt.trail_color.solid_tip");
+            case GRADIENT -> tr("opt.trail_color.gradient_tip");
+            case LEGACY -> null;
+        } : hovered.tip;
+        if (tip != null) {
+            int tipWidth = Math.min(220, Math.max(1, width - 16));
+            graphics.renderTooltip(font, font.split(tip, tipWidth), mouseX, mouseY);
         }
     }
 
@@ -866,7 +1149,23 @@ public final class TrailConfigScreen extends Screen {
         }
     }
 
-    private final class TabButton extends OptionWidget {
+    private abstract class PressControl extends OptionWidget {
+        PressControl(int x, int y, int width, int height, Component message, boolean clipToContent) {
+            super(x, y, width, height, message, clipToContent);
+        }
+
+        @Override
+        public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+            if (active && visible && isFocused() && CommonInputs.selected(keyCode)) {
+                playDownSound(Minecraft.getInstance().getSoundManager());
+                onClick(getX() + getWidth() / 2.0D, getY() + getHeight() / 2.0D);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private final class TabButton extends PressControl {
         private final Tab target;
 
         TabButton(int x, int y, int width, int height, Tab target) {
@@ -888,16 +1187,17 @@ public final class TrailConfigScreen extends Screen {
             } else if (isHoveredOrFocused()) {
                 graphics.fill(getX(), getY(), getX() + getWidth(), getY() + getHeight(), 0xFF131F30);
             }
-            graphics.drawString(font, getMessage(), getX() + 8, getY() + 5, selected ? ACCENT : TEXT_DIM);
+            graphics.drawString(font, fit(getMessage(), getWidth() - 12), getX() + 8,
+                    getY() + getHeight() / 2 - 4, selected ? ACCENT : TEXT_DIM);
         }
     }
 
-    private final class FooterButton extends OptionWidget {
+    private final class ActionButton extends PressControl {
         private final boolean primary;
         private final Runnable action;
 
-        FooterButton(int x, int y, int width, int height, Component label, boolean primary, Runnable action) {
-            super(x, y, width, height, label, false);
+        ActionButton(int x, int y, int width, int height, Component label, boolean primary, boolean clipToContent, Runnable action) {
+            super(x, y, width, height, label, clipToContent);
             this.primary = primary;
             this.action = action;
         }
@@ -909,16 +1209,23 @@ public final class TrailConfigScreen extends Screen {
 
         @Override
         protected void renderWidget(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-            boolean hovered = isHoveredOrFocused();
-            int bg = primary ? (hovered ? ACCENT : ACCENT_DARK) : (hovered ? SLOT_BG_HOVER : SLOT_BG);
-            int textColor = primary ? 0xFF0B2233 : TEXT;
-            graphics.fill(getX(), getY(), getX() + getWidth(), getY() + getHeight(), bg);
-            graphics.fill(getX(), getY(), getX() + getWidth(), getY() + 1, primary ? 0x44FFFFFF : 0x22FFFFFF);
-            graphics.drawCenteredString(font, getMessage(), getX() + getWidth() / 2, getY() + 4, textColor);
+            drawActionButton(graphics, font, getMessage(), getX(), getY(), getWidth(), getHeight(),
+                    primary, active, isHoveredOrFocused());
         }
     }
 
-    private final class PillToggle extends OptionWidget {
+    static void drawActionButton(GuiGraphics graphics, Font font, Component label, int x, int y, int width, int height,
+                                 boolean primary, boolean active, boolean hovered) {
+        int bg = !active ? DISABLED_BG
+                : primary ? (hovered ? ACCENT : ACCENT_DARK) : (hovered ? SLOT_BG_HOVER : SLOT_BG);
+        int textColor = !active ? TEXT_DIM : primary ? 0xFF0B2233 : TEXT;
+        graphics.fill(x, y, x + width, y + height, bg);
+        graphics.fill(x, y, x + width, y + 1, primary ? 0x44FFFFFF : 0x22FFFFFF);
+        String text = font.plainSubstrByWidth(label.getString(), Math.max(0, width - 8));
+        graphics.drawCenteredString(font, text, x + width / 2, y + height / 2 - 4, textColor);
+    }
+
+    private final class PillToggle extends PressControl {
         private final BooleanSupplier getter;
         private final Consumer<Boolean> setter;
         private float knob;
@@ -1009,9 +1316,17 @@ public final class TrailConfigScreen extends Screen {
         public boolean mouseReleased(double mouseX, double mouseY, int button) {
             if (dragging && button == 0) {
                 dragging = false;
-                    return true;
+                return true;
             }
             return super.mouseReleased(mouseX, mouseY, button);
+        }
+
+        @Override
+        public void setFocused(boolean focused) {
+            super.setFocused(focused);
+            if (!focused) {
+                dragging = false;
+            }
         }
 
         @Override
@@ -1036,16 +1351,20 @@ public final class TrailConfigScreen extends Screen {
         }
     }
 
-    /** "残影颜色"一行右侧的色块按钮：显示当前颜色和十六进制值，点击弹出调色盘。 */
-    private final class ColorSwatch extends OptionWidget {
+    /** 显示绑定的颜色与来源，点击打开同一个 HSV 调色盘。 */
+    private class ColorSwatch extends PressControl {
+        private final ColorBinding binding;
+        private final BooleanSupplier usesDye;
 
-        ColorSwatch(int x, int y, int width) {
+        ColorSwatch(int x, int y, int width, ColorBinding binding, BooleanSupplier usesDye) {
             super(x, y, width, 14, Component.empty(), true);
+            this.binding = binding;
+            this.usesDye = usesDye;
         }
 
         @Override
         public void onClick(double mouseX, double mouseY) {
-            openColorPicker();
+            openColorPicker(this);
         }
 
         @Override
@@ -1056,16 +1375,44 @@ public final class TrailConfigScreen extends Screen {
             int h = getHeight();
             graphics.fill(x, y, x + w, y + h, active ? (isHoveredOrFocused() ? SLOT_BG_HOVER : SLOT_BG) : 0xFF1A2230);
             graphics.fill(x, y + h - 1, x + w, y + h, active ? ACCENT_DARK : 0xFF2A3648);
-            // 色块：中间是当前颜色，外面一圈暗边
-            int color = TrailConfig.AFTERIMAGE_COLOR.get() & 0xFFFFFF;
+            int color = (picker == this ? pickerRgb : binding.getter().getAsInt()) & 0xFFFFFF;
             int chip = h - 6;
             graphics.fill(x + 3, y + 2, x + 5 + chip, y + 4 + chip, 0xFF000000);
             graphics.fill(x + 4, y + 3, x + 4 + chip, y + 3 + chip, 0xFF000000 | color);
-            graphics.drawCenteredString(font, hex(color), x + (w + chip + 8) / 2, y + 3, active ? TEXT : TEXT_DIM);
+            boolean dye = (picker != this || pickerDrag == 0) && usesDye.getAsBoolean();
+            Component label = dye ? tr("palette.dye_color") : Component.literal(hex(color));
+            graphics.drawCenteredString(font, fit(label, w - chip - 12), x + (w + chip + 8) / 2, y + 3,
+                    active ? TEXT : TEXT_DIM);
         }
     }
 
-    private final class CycleControl extends OptionWidget {
+    private final class TrailColorControl extends ColorSwatch {
+        TrailColorControl(int x) {
+            super(x, 0, 116, TRAIL_PALETTE,
+                    () -> TrailConfig.effectiveColorMode() == TrailConfig.TrailColorMode.DYE);
+        }
+
+        @Override
+        public void onClick(double mouseX, double mouseY) {
+            if (TrailConfig.effectiveColorMode() == TrailConfig.TrailColorMode.GRADIENT) {
+                openGradientEditor();
+            } else {
+                super.onClick(mouseX, mouseY);
+            }
+        }
+
+        @Override
+        protected void renderWidget(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+            if (TrailConfig.effectiveColorMode() == TrailConfig.TrailColorMode.GRADIENT) {
+                drawActionButton(graphics, font, tr("gradient.edit"), getX(), getY(), getWidth(), getHeight(),
+                        false, active, isHoveredOrFocused());
+            } else {
+                super.renderWidget(graphics, mouseX, mouseY, partialTick);
+            }
+        }
+    }
+
+    private final class CycleControl extends PressControl {
         private final List<Component> labels;
         private final IntSupplier getter;
         private final IntConsumer setter;
@@ -1088,7 +1435,7 @@ public final class TrailConfigScreen extends Screen {
             if (active && visible && button == 1 && withinContent(mouseY) && clicked(mouseX, mouseY)) {
                 playDownSound(Minecraft.getInstance().getSoundManager());
                 setter.accept((getter.getAsInt() + labels.size() - 1) % labels.size());
-                    return true;
+                return true;
             }
             return super.mouseClicked(mouseX, mouseY, button);
         }
@@ -1102,7 +1449,7 @@ public final class TrailConfigScreen extends Screen {
             graphics.fill(x, y, x + w, y + h, active ? (isHoveredOrFocused() ? SLOT_BG_HOVER : SLOT_BG) : 0xFF1A2230);
             graphics.fill(x, y + h - 1, x + w, y + h, active ? ACCENT_DARK : 0xFF2A3648);
             Component label = labels.get(Mth.clamp(getter.getAsInt(), 0, labels.size() - 1));
-            graphics.drawCenteredString(font, label, x + w / 2, y + 3, active ? TEXT : TEXT_DIM);
+            graphics.drawCenteredString(font, fit(label, w - 28), x + w / 2, y + 3, active ? TEXT : TEXT_DIM);
             int arrow = active ? ACCENT : 0xFF4A5B72;
             graphics.drawString(font, "<", x + 4, y + 3, arrow);
             graphics.drawString(font, ">", x + w - 8, y + 3, arrow);

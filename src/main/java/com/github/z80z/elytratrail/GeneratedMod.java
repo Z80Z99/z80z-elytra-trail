@@ -15,6 +15,13 @@ public final class GeneratedMod {
         ModLoadingContext.get().registerConfig(ModConfig.Type.CLIENT, TrailConfig.CLIENT_SPEC, "elytra_trails-client.toml");
         TrailNetwork.register();
         if (FMLEnvironment.dist.isClient()) {
+            ClientSetup.registerConfigScreen();
+        }
+    }
+
+    /** 将含 Screen 类型的工厂留在独立类里，独立服务端加载入口时不会解析它。 */
+    private static final class ClientSetup {
+        private static void registerConfigScreen() {
             ModLoadingContext.get().registerExtensionPoint(ConfigScreenHandler.ConfigScreenFactory.class,
                     () -> new ConfigScreenHandler.ConfigScreenFactory((minecraft, parent) -> new TrailConfigScreen(parent)));
         }

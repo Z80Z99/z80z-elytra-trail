@@ -1,0 +1,10 @@
+{
+  "elytra_wind": {
+    "sounds": [
+      {
+        "name": "z80z_elytra_trail:elytra/wind_loop",
+        "attenuation_distance": 24
+      }
+    ]
+  }
+}

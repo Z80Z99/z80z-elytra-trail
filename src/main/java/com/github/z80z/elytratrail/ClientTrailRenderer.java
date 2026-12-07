@@ -3,12 +3,12 @@ package com.github.z80z.elytratrail;
 import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
-import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderStateShard;
@@ -21,79 +21,64 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
+import org.joml.Vector3f;
 
 import java.util.Deque;
-import java.util.Iterator;
 
-/**
- * 连续拖尾丝带：走标准实体渲染管线（事件 PoseStack + MultiBufferSource + 自定义加色 RenderType），
- * 矩阵与提交全部由原版处理。丝带沿相机右向量展开（billboard，任意视角不退化），
- * 头宽亮尾细暗；距相机 1.2 格内的段剔除并淡出，避免第一人称贴脸楔形伪影。
- *
- * 热路径零分配：每帧为每条丝带构建样条与顶点时只做标量运算，复用静态缓冲，
- * 不创建 Vec3 / 集合 / 数组（渲染为单线程，静态缓冲安全）。
- */
+/** 四条相邻色带在同一几何批次内组成亮芯和渐暗边缘。 */
 @Mod.EventBusSubscriber(modid = GeneratedMod.MOD_ID, value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ClientTrailRenderer {
+    /** 距镜头不足这个距离时完全透明，两倍处恢复。只用于避免贴脸闪烁，范围要小，拖尾才能贴着玩家开始。 */
+    static final double NEAR_CULL = 0.5D;
+    private static final int SUBDIVISIONS = 2;
+    private static final int MAX_POINTS = (TrailTuning.MAX_SAMPLES - 1) * SUBDIVISIONS + 1;
+    private static final double[] SPLINE = new double[MAX_POINTS * 3];
+    private static final double[] SIDE = new double[MAX_POINTS * 3];
+    private static final double[] ARC = new double[MAX_POINTS];
+    private static final Section START = new Section(), END = new Section();
+    private static final TrailStyleProfile.Slices SLICES = new TrailStyleProfile.Slices();
+    /** 云后阶段的全局视图矩阵已包含镜头旋转；顶点只需保持镜头相对坐标。 */
+    private static final Matrix4f CAMERA_RELATIVE = new Matrix4f();
 
-    private static final double NEAR_CULL = 1.2D;
+    private static final RenderType RIBBON_TYPE = trailType("trail_ribbon", false, false);
+    private static final RenderType WING_TYPE = trailType("trail_wing_span", true, false);
+    private static final RenderType WING_FADE_TYPE = trailType("trail_wing_fade", true, true);
 
-    private static final float[] FLAME_HEAD = {1.00F, 0.82F, 0.30F};
-    private static final float[] FLAME_TAIL = {0.85F, 0.18F, 0.05F};
-    private static final float[] SOUL_HEAD = {0.45F, 0.95F, 0.90F};
-    private static final float[] SOUL_TAIL = {0.15F, 0.30F, 0.90F};
-
-    /** 固定色样式的颜色缓存（样式 -> RGB），避免每段每帧新建 float[]。 */
-    private static final float[][] STYLE_COLORS = buildStyleColors();
-
-    /** 样条点复用缓冲：[x0,y0,z0, x1,y1,z1, ...]，容量按最大历史长度预分配。 */
-    private static final double[] SPLINE = new double[3 * ((ClientTrailManager.HISTORY_LENGTH - 1) * 2 + 1)];
-
-    /** 加色、无背面剔除、不写深度的 QUADS 渲染类型。 */
-    private static final RenderType RIBBON_TYPE = RenderType.create(
-            GeneratedMod.MOD_ID + ":trail_ribbon",
-            DefaultVertexFormat.POSITION_COLOR,
-            VertexFormat.Mode.QUADS,
-            512,
-            false,
-            false,
-            RenderType.CompositeState.builder()
-                    .setShaderState(new RenderStateShard.ShaderStateShard(GameRenderer::getPositionColorShader))
-                    .setTransparencyState(new RenderStateShard.TransparencyStateShard(
-                            "trail_additive",
-                            () -> {
-                                RenderSystem.enableBlend();
-                                RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
-                            },
-                            () -> {
-                                RenderSystem.disableBlend();
-                                RenderSystem.defaultBlendFunc();
-                            }))
-                    .setCullState(new RenderStateShard.CullStateShard(false))
-                    .setWriteMaskState(new RenderStateShard.WriteMaskStateShard(true, false))
-                    .createCompositeState(false));
+    private static RenderType trailType(String name, boolean surface, boolean pixelFade) {
+        return RenderType.create(GeneratedMod.MOD_ID + ":" + name,
+                DefaultVertexFormat.POSITION_COLOR, VertexFormat.Mode.QUADS, 512, false, surface,
+                RenderType.CompositeState.builder()
+                        .setShaderState(new RenderStateShard.ShaderStateShard(
+                                pixelFade ? TrailLayerShader::instance : GameRenderer::getPositionColorShader))
+                        .setTransparencyState(new RenderStateShard.TransparencyStateShard(
+                                surface ? "trail_translucent" : "trail_additive",
+                                () -> {
+                                    RenderSystem.enableBlend();
+                                    if (pixelFade) {
+                                        RenderSystem.blendFunc(GlStateManager.SourceFactor.ONE, GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA);
+                                    } else if (surface) {
+                                        // 宽面保留天空底色；加色在多段重叠时容易堆成泛白的块。
+                                        RenderSystem.defaultBlendFunc();
+                                    } else {
+                                        RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
+                                    }
+                                },
+                                () -> {
+                                    RenderSystem.disableBlend();
+                                    RenderSystem.defaultBlendFunc();
+                                }))
+                        .setCullState(new RenderStateShard.CullStateShard(false))
+                        .setWriteMaskState(new RenderStateShard.WriteMaskStateShard(true, false))
+                        .createCompositeState(false));
+    }
 
     private ClientTrailRenderer() {
     }
 
-    private static float[][] buildStyleColors() {
-        TrailConfig.TrailStyle[] styles = TrailConfig.TrailStyle.values();
-        float[][] table = new float[styles.length][];
-        for (TrailConfig.TrailStyle style : styles) {
-            table[style.ordinal()] = switch (style) {
-                case END_ROD -> new float[]{1.00F, 0.95F, 0.78F};
-                case ENCHANT -> new float[]{0.62F, 0.30F, 0.95F};
-                case SPARK -> new float[]{0.70F, 0.90F, 1.00F};
-                case CHERRY -> new float[]{1.00F, 0.66F, 0.82F};
-                default -> null;
-            };
-        }
-        return table;
-    }
-
     @SubscribeEvent
     public static void onRenderLevelStage(RenderLevelStageEvent event) {
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
+        RenderLevelStageEvent.Stage stage = event.getStage();
+        if (stage != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS && stage != RenderLevelStageEvent.Stage.AFTER_WEATHER) {
             return;
         }
         Minecraft minecraft = Minecraft.getInstance();
@@ -101,236 +86,274 @@ public final class ClientTrailRenderer {
         if (level == null || ClientTrailManager.trails().isEmpty()) {
             return;
         }
-
-        TrailConfig.TrailShape shape = TrailConfig.TRAIL_SHAPE.get();
-        TrailConfig.TrailStyle style = TrailConfig.TRAIL_STYLE.get();
-        boolean streamer = shape == TrailConfig.TrailShape.STREAMER || shape == TrailConfig.TrailShape.BOTH;
-        boolean wingTips = shape == TrailConfig.TrailShape.WING_TIPS || shape == TrailConfig.TrailShape.BOTH;
-        if (!streamer && !wingTips) {
+        var renderer = event.getLevelRenderer();
+        var main = minecraft.getMainRenderTarget();
+        boolean fabulous = renderer.getWeatherTarget() != null;
+        boolean layered = fabulous && ClientFabulousTrailRenderer.available(renderer, main);
+        // 极佳合成所需的着色器或缓冲不齐时，退回旧绘制时机，不把拖尾画进降水层。
+        boolean afterClouds = !fabulous || layered;
+        if (stage != (afterClouds ? RenderLevelStageEvent.Stage.AFTER_WEATHER : RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS)) {
             return;
         }
 
+        TrailConfig.TrailShape shape = TrailConfig.TRAIL_SHAPE.get();
+        boolean wingSpan = shape == TrailConfig.TrailShape.WING_SPAN;
+        boolean pixelFade = wingSpan && afterClouds && TrailLayerShader.instance() != null;
+        TrailConfig.TrailStyle style = TrailConfig.TRAIL_STYLE.get().visualStyle();
+        int length = TrailConfig.TRAIL_LENGTH.get();
+        float opacity = TrailConfig.TRAIL_OPACITY.get() / 100.0F;
+        int brightness = TrailConfig.TRAIL_BRIGHTNESS.get();
+        if (opacity <= 0.0F || brightness == 0) {
+            return;
+        }
         Camera camera = event.getCamera();
-        Vec3 camPos = camera.getPosition();
+        Vec3 cameraPos = camera.getPosition();
         float partialTick = event.getPartialTick();
-        long now = level.getGameTime();
-
-        // 相机右向量（世界空间，已归一化）：丝带沿它展开，恒垂直视线。
+        long now = ClientTrailManager.clock();
         Quaternionf rotation = camera.rotation();
         float qx = rotation.x(), qy = rotation.y(), qz = rotation.z(), qw = rotation.w();
         float rx = 1.0F - 2.0F * (qy * qy + qz * qz);
         float ry = 2.0F * (qx * qy + qz * qw);
         float rz = 2.0F * (qx * qz - qy * qw);
-
-        PoseStack pose = event.getPoseStack();
-        pose.pushPose();
-        pose.translate(-camPos.x, -camPos.y, -camPos.z);
-        Matrix4f matrix = pose.last().pose();
-
-        double camX = camPos.x, camY = camPos.y, camZ = camPos.z;
+        Matrix4f matrix = afterClouds ? CAMERA_RELATIVE : event.getPoseStack().last().pose();
+        // 一像素在镜头前单位距离上的世界长度：取自本帧实际使用的投影矩阵，自动包含视场角和窗口比例。
+        float projection = event.getProjectionMatrix().m11();
+        double pixel = projection > 0.0F ? 2.0D / (projection * minecraft.getWindow().getHeight()) : 0.0D;
+        Vector3f look = camera.getLookVector();
+        Vec3 forward = new Vec3(look.x(), look.y(), look.z());
+        RenderType type = pixelFade ? WING_FADE_TYPE : wingSpan ? WING_TYPE : RIBBON_TYPE;
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
-        VertexConsumer consumer = buffers.getBuffer(RIBBON_TYPE);
+        VertexConsumer consumer = layered ? ClientFabulousTrailRenderer.beginBatch() : buffers.getBuffer(type);
         for (ClientTrailManager.TrailState state : ClientTrailManager.trails()) {
-            if (!state.active) {
+            boolean empty = wingSpan ? state.leftWingSpan.isEmpty() && state.rightWingSpan.isEmpty() : state.paths.isEmpty();
+            if (state.shape != shape || empty
+                    || !(level.getEntity(state.entityId) instanceof AbstractClientPlayer player)
+                    || player != state.anchorPlayer || player.position().distanceToSqr(cameraPos) > 64.0D * 64.0D
+                    || wingSpan && !ClientTrailAnchors.hasVanillaElytra(player)) {
                 continue;
             }
-            net.minecraft.world.entity.Entity entity = level.getEntity(state.entityId);
-            if (entity == null) {
+            float fade = state.fade(now, partialTick) * opacity;
+            TrailGradient gradient = ClientTrailPaletteSync.renderGradient(player);
+            int tint = player == minecraft.player ? ClientTrailPaletteSync.renderColor(state.color) : state.color;
+            int color = TrailTuning.brightened(tint, brightness);
+            if (fade <= 0.0F || (gradient == null ? color == 0 : !gradient.emitsLight())) {
                 continue;
             }
-            // 距离剔除：远处丝带只有几像素，不值得付出全量构建成本。
-            double dx = entity.getX() - camX, dy = entity.getY() - camY, dz = entity.getZ() - camZ;
-            if (dx * dx + dy * dy + dz * dz > 64.0D * 64.0D) {
+            boolean live = state.sampling && player.isFallFlying();
+            var anchors = live ? ClientTrailAnchors.forFrame(event, player, state.wingPose, shape) : null;
+            float momentum = Mth.lerp(partialTick, state.previousMomentum, state.momentum);
+            if (wingSpan) {
+                ClientWingTrailRenderer.draw(consumer, matrix, cameraPos, forward, pixel, state, anchors, style, gradient, color,
+                        brightness, fade, momentum, length, pixelFade);
                 continue;
             }
-            Vec3 headPos = entity.getPosition(partialTick);
-            if (streamer) {
-                ribbon(consumer, matrix, rx, ry, rz, state.center,
-                        headPos.x, headPos.y + 0.1D, headPos.z, camX, camY, camZ,
-                        0.16D, 1.25D, style, state.color, now, 2);
-            }
-            if (wingTips) {
-                // 与 ClientTrailManager.updateAnchors 相同的水平右向向量
-                Vec3 movement = entity.getDeltaMovement();
-                double hx = movement.x, hz = movement.z;
-                double hl = Math.sqrt(hx * hx + hz * hz);
-                double wx, wz;
-                if (hl * hl > 1.0E-5D) {
-                    wx = -hz / hl;
-                    wz = hx / hl;
-                } else {
-                    double yaw = Math.toRadians(entity.getYRot());
-                    wx = Math.cos(yaw);
-                    wz = Math.sin(yaw);
+            for (var entry : state.paths.entrySet()) {
+                TrailAnchor anchor = entry.getKey();
+                if (anchor.onWing() && !ClientTrailAnchors.hasVanillaElytra(player)) {
+                    continue;
                 }
-                double chestY = headPos.y + 0.78D;
-                ribbon(consumer, matrix, rx, ry, rz, state.left,
-                        headPos.x + wx * 0.86D, chestY, headPos.z + wz * 0.86D, camX, camY, camZ,
-                        0.09D, 0.90D, style, state.color, now, 2);
-                ribbon(consumer, matrix, rx, ry, rz, state.right,
-                        headPos.x - wx * 0.86D, chestY, headPos.z - wz * 0.86D, camX, camY, camZ,
-                        0.09D, 0.90D, style, state.color, now, 2);
+                Vec3 head = anchors == null ? null : anchors.at(anchor);
+                if (live && head == null) {
+                    continue;
+                }
+                ribbon(consumer, matrix, rx, ry, rz, entry.getValue(), head, cameraPos, forward, pixel,
+                        anchor.halfWidth, style, gradient, color, brightness, fade, momentum, length);
             }
         }
-        pose.popPose();
-        buffers.endBatch(RIBBON_TYPE);
+        if (layered || pixelFade) {
+            TrailLayerShader.configure(!wingSpan, pixelFade);
+        }
+        if (layered) {
+            ClientFabulousTrailRenderer.capture(renderer, main, wingSpan);
+        } else {
+            buffers.endBatch(type);
+            if (afterClouds) {
+                // 批次结束会重开深度写入；恢复普通画质天气阶段在世界边界绘制前的状态。
+                RenderSystem.depthMask(false);
+            }
+        }
     }
 
-    /**
-     * 沿轨迹样条生成 billboard 丝带；history 头部是最新点（贴身），尾部最旧。
-     * (headX, headY, headZ) 为实体的插值位置：每帧覆盖头部 tick 采样点，使丝带头帧级平滑。
-     * 顶点为世界绝对坐标，变换由 matrix 完成。
-     */
-    private static void ribbon(VertexConsumer consumer, Matrix4f matrix,
-                               float rightX, float rightY, float rightZ, Deque<Vec3> history,
-                               double headX, double headY, double headZ,
-                               double camX, double camY, double camZ,
-                               double halfWidth, double intensity,
-                               TrailConfig.TrailStyle style, int color, long now, int subdivisions) {
-        int count = history.size();
-        if (count < 3) {
+    private static void ribbon(VertexConsumer consumer, Matrix4f matrix, float rx, float ry, float rz,
+                               Deque<ClientTrailManager.TrailPoint> history, Vec3 head, Vec3 camera, Vec3 forward,
+                               double pixel, float halfWidth, TrailConfig.TrailStyle style, TrailGradient gradient, int color,
+                               int brightness, float fade, float momentum, int lengthPercent) {
+        if (history.size() < 2) {
             return;
         }
-        int total = (count - 1) * subdivisions + 1;
-
-        // 1) 历史点写入复用缓冲（尾部最旧 -> 头部最新），头部用插值位置覆盖。
-        //    samples[i] 落在 SPLINE[i*SUB .. ]：先按 stride=3*subdivisions 落点，再插值填充。
-        int stride = 3 * subdivisions;
-        int index = 0;
-        Iterator<Vec3> iterator = history.descendingIterator();
-        while (iterator.hasNext()) {
-            Vec3 p = iterator.next();
-            int base = index * stride;
-            SPLINE[base] = p.x;
-            SPLINE[base + 1] = p.y;
-            SPLINE[base + 2] = p.z;
-            index++;
+        boolean shortTrail = style == TrailConfig.TrailStyle.MOMENTUM;
+        int ageLimit = shortTrail ? TrailTuning.momentumTicks(lengthPercent) : Integer.MAX_VALUE;
+        int controlCount = writeControls(history, head, camera, TrailTuning.sampleCount(lengthPercent), ageLimit);
+        if (controlCount < 2) {
+            return;
         }
-        int headBase = (count - 1) * stride;
-        SPLINE[headBase] = headX;
-        SPLINE[headBase + 1] = headY;
-        SPLINE[headBase + 2] = headZ;
-
-        // 2) Catmull-Rom 插值填充各控制点之间的细分点
-        for (int i = 0; i < count - 1; i++) {
-            int i0 = Math.max(0, i - 1) * stride;
-            int i1 = i * stride;
-            int i2 = (i + 1) * stride;
-            int i3 = Math.min(count - 1, i + 2) * stride;
-            double p0x = SPLINE[i0], p0y = SPLINE[i0 + 1], p0z = SPLINE[i0 + 2];
-            double p1x = SPLINE[i1], p1y = SPLINE[i1 + 1], p1z = SPLINE[i1 + 2];
-            double p2x = SPLINE[i2], p2y = SPLINE[i2 + 1], p2z = SPLINE[i2 + 2];
-            double p3x = SPLINE[i3], p3y = SPLINE[i3 + 1], p3z = SPLINE[i3 + 2];
-            for (int s = 1; s < subdivisions; s++) {
-                double t = s / (double) subdivisions;
-                double t2 = t * t;
-                double t3 = t2 * t;
-                int out = i1 + s * 3;
-                SPLINE[out] = 0.5D * ((2.0D * p1x) + (-p0x + p2x) * t
-                        + (2.0D * p0x - 5.0D * p1x + 4.0D * p2x - p3x) * t2
-                        + (-p0x + 3.0D * p1x - 3.0D * p2x + p3x) * t3);
-                SPLINE[out + 1] = 0.5D * ((2.0D * p1y) + (-p0y + p2y) * t
-                        + (2.0D * p0y - 5.0D * p1y + 4.0D * p2y - p3y) * t2
-                        + (-p0y + 3.0D * p1y - 3.0D * p2y + p3y) * t3);
-                SPLINE[out + 2] = 0.5D * ((2.0D * p1z) + (-p0z + p2z) * t
-                        + (2.0D * p0z - 5.0D * p1z + 4.0D * p2z - p3z) * t2
-                        + (-p0z + 3.0D * p1z - 3.0D * p2z + p3z) * t3);
-            }
+        int count = subdivide(controlCount);
+        count = measureArc(count, shortTrail ? TrailTuning.momentumArcLimit(momentum, lengthPercent) : Double.POSITIVE_INFINITY);
+        double length = ARC[count - 1];
+        if (length < 0.005D) {
+            return;
         }
+        calculateSides(count, rx, ry, rz);
 
-        // 3) 沿样条生成四边形条带
-        float[] fixed = STYLE_COLORS[style.ordinal()];
-        float dustR = 0F, dustG = 0F, dustB = 0F;
-        if (style == TrailConfig.TrailStyle.DUST) {
-            dustR = ((color >> 16) & 255) / 255.0F;
-            dustG = ((color >> 8) & 255) / 255.0F;
-            dustB = (color & 255) / 255.0F;
-        }
-        double invTotal = 1.0D / (total - 1);
-
-        // 前一段的终点作为当前段起点，逐段推进（样条点紧密相邻）
-        double ax = SPLINE[0], ay = SPLINE[1], az = SPLINE[2];
-        for (int i = 0; i + 1 < total; i++) {
-            int segB = (i + 1) * 3;
-            double bx = SPLINE[segB], by = SPLINE[segB + 1], bz = SPLINE[segB + 2];
-            double ddx = bx - ax, ddy = by - ay, ddz = bz - az;
-            if (ddx * ddx + ddy * ddy + ddz * ddz < 1.0E-12D) {
-                ax = bx; ay = by; az = bz;
+        float lift = TrailStyleProfile.coreLift(style);
+        float shoulder = TrailStyleProfile.shoulderAlpha(style);
+        for (int i = 0; i + 1 < count; i++) {
+            double arc = ARC[i], span = ARC[i + 1] - arc;
+            if (span < 1.0E-6D) {
                 continue;
             }
-            double dax = ax - camX, day = ay - camY, daz = az - camZ;
-            double dbx = bx - camX, dby = by - camY, dbz = bz - camZ;
-            double distA = Math.sqrt(dax * dax + day * day + daz * daz);
-            double distB = Math.sqrt(dbx * dbx + dby * dby + dbz * dbz);
-            if (Math.max(distA, distB) < NEAR_CULL) {
-                ax = bx; ay = by; az = bz;
-                continue;
-            }
-
-            // progress 越小越贴近玩家头部（SPLINE[0] 是最旧的尾部点）
-            double progressA = 1.0D - i * invTotal;
-            double progressB = 1.0D - (i + 1) * invTotal;
-            double widthA = halfWidth * (1.0D - progressA) + 0.008D;
-            double widthB = halfWidth * (1.0D - progressB) + 0.008D;
-            float nearFadeA = (float) Mth.clamp((distA - NEAR_CULL) / NEAR_CULL, 0.0D, 1.0D);
-            float nearFadeB = (float) Mth.clamp((distB - NEAR_CULL) / NEAR_CULL, 0.0D, 1.0D);
-            float brightnessA = (float) ((1.0D - progressA) * intensity) * nearFadeA;
-            float brightnessB = (float) ((1.0D - progressB) * intensity) * nearFadeB;
-
-            float rA, gA, bA, rB, gB, bB;
-            if (fixed != null) {
-                rA = rB = fixed[0]; gA = gB = fixed[1]; bA = bB = fixed[2];
-            } else if (style == TrailConfig.TrailStyle.DUST) {
-                rA = rB = dustR; gA = gB = dustG; bA = bB = dustB;
-            } else {
-                switch (style) {
-                    case FLAME -> {
-                        rA = FLAME_HEAD[0] + (FLAME_TAIL[0] - FLAME_HEAD[0]) * (float) progressA;
-                        gA = FLAME_HEAD[1] + (FLAME_TAIL[1] - FLAME_HEAD[1]) * (float) progressA;
-                        bA = FLAME_HEAD[2] + (FLAME_TAIL[2] - FLAME_HEAD[2]) * (float) progressA;
-                        rB = FLAME_HEAD[0] + (FLAME_TAIL[0] - FLAME_HEAD[0]) * (float) progressB;
-                        gB = FLAME_HEAD[1] + (FLAME_TAIL[1] - FLAME_HEAD[1]) * (float) progressB;
-                        bB = FLAME_HEAD[2] + (FLAME_TAIL[2] - FLAME_HEAD[2]) * (float) progressB;
-                    }
-                    case SOUL_FIRE -> {
-                        rA = SOUL_HEAD[0] + (SOUL_TAIL[0] - SOUL_HEAD[0]) * (float) progressA;
-                        gA = SOUL_HEAD[1] + (SOUL_TAIL[1] - SOUL_HEAD[1]) * (float) progressA;
-                        bA = SOUL_HEAD[2] + (SOUL_TAIL[2] - SOUL_HEAD[2]) * (float) progressA;
-                        rB = SOUL_HEAD[0] + (SOUL_TAIL[0] - SOUL_HEAD[0]) * (float) progressB;
-                        gB = SOUL_HEAD[1] + (SOUL_TAIL[1] - SOUL_HEAD[1]) * (float) progressB;
-                        bB = SOUL_HEAD[2] + (SOUL_TAIL[2] - SOUL_HEAD[2]) * (float) progressB;
-                    }
-                    default -> { // RAINBOW
-                        int rgbA = Mth.hsvToRgb(frac(now * 0.02F + i * 0.015F - (float) progressA * 0.25F), 0.85F, 1.0F);
-                        int rgbB = Mth.hsvToRgb(frac(now * 0.02F + (i + 1) * 0.015F - (float) progressB * 0.25F), 0.85F, 1.0F);
-                        rA = ((rgbA >> 16) & 255) / 255.0F; gA = ((rgbA >> 8) & 255) / 255.0F; bA = (rgbA & 255) / 255.0F;
-                        rB = ((rgbB >> 16) & 255) / 255.0F; gB = ((rgbB >> 8) & 255) / 255.0F; bB = (rgbB & 255) / 255.0F;
-                    }
+            SLICES.begin(style, gradient, length, arc, ARC[i + 1]);
+            while (SLICES.next()) {
+                section(START, i, (SLICES.from * length - arc) / span, SLICES.from, SLICES.tip(SLICES.from),
+                        halfWidth, style, gradient, color, brightness, fade, momentum, forward, pixel);
+                section(END, i, (SLICES.to * length - arc) / span, SLICES.to, SLICES.tip(SLICES.to),
+                        halfWidth, style, gradient, color, brightness, fade, momentum, forward, pixel);
+                // 两侧截面的亮芯比例各自补足，四条相邻色带共用顶点，不叠画。
+                float coreA = START.core, coreB = END.core;
+                if ((START.alpha > 0.0F || END.alpha > 0.0F) && !passesThroughCamera(START, END)) {
+                    band(consumer, matrix, -1.0F, -1.0F, -coreA, -coreB, 0.0F, lift * 0.25F, 0.0F, shoulder);
+                    band(consumer, matrix, -coreA, -coreB, 0.0F, 0.0F, lift * 0.25F, lift, shoulder, 0.96F);
+                    band(consumer, matrix, 0.0F, 0.0F, coreA, coreB, lift, lift * 0.25F, 0.96F, shoulder);
+                    band(consumer, matrix, coreA, coreB, 1.0F, 1.0F, lift * 0.25F, 0.0F, shoulder, 0.0F);
                 }
             }
-
-            putVertex(consumer, matrix, ax + rightX * widthA, ay + rightY * widthA, az + rightZ * widthA, rA, gA, bA, brightnessA);
-            putVertex(consumer, matrix, ax - rightX * widthA, ay - rightY * widthA, az - rightZ * widthA, rA, gA, bA, brightnessA);
-            putVertex(consumer, matrix, bx - rightX * widthB, by - rightY * widthB, bz - rightZ * widthB, rB, gB, bB, brightnessB);
-            putVertex(consumer, matrix, bx + rightX * widthB, by + rightY * widthB, bz + rightZ * widthB, rB, gB, bB, brightnessB);
-
-            ax = bx; ay = by; az = bz;
         }
     }
 
-    private static void putVertex(VertexConsumer consumer, Matrix4f matrix,
-                                  double x, double y, double z,
-                                  float r, float g, float b, float brightness) {
-        consumer.vertex(matrix, (float) x, (float) y, (float) z)
-                .color(byteChannel(r, brightness), byteChannel(g, brightness), byteChannel(b, brightness), 255)
-                .endVertex();
+    private static int writeControls(Deque<ClientTrailManager.TrailPoint> history, Vec3 head, Vec3 camera,
+                                     int sampleLimit, int ageLimit) {
+        int count = 0;
+        long newestTick = history.getFirst().tick();
+        for (ClientTrailManager.TrailPoint point : history) {
+            if (count >= sampleLimit || newestTick - point.tick() > ageLimit) {
+                break;
+            }
+            Vec3 p = count == 0 && head != null ? head : point.position();
+            int start = count++ * SUBDIVISIONS * 3;
+            SPLINE[start] = p.x - camera.x;
+            SPLINE[start + 1] = p.y - camera.y;
+            SPLINE[start + 2] = p.z - camera.z;
+        }
+        return count;
     }
 
-    private static int byteChannel(float value, float brightness) {
-        return Mth.clamp((int) (value * brightness * 255.0F), 0, 255);
+    private static int subdivide(int controls) {
+        int stride = SUBDIVISIONS * 3;
+        for (int i = 0; i + 1 < controls; i++) {
+            int p0 = Math.max(0, i - 1) * stride;
+            int p1 = i * stride;
+            int p2 = p1 + stride;
+            int p3 = Math.min(controls - 1, i + 2) * stride;
+            for (int axis = 0; axis < 3; axis++) {
+                // Catmull–Rom 在两点正中的权重：-1/16、9/16、9/16、-1/16。
+                SPLINE[p1 + 3 + axis] = (9.0D * (SPLINE[p1 + axis] + SPLINE[p2 + axis])
+                        - SPLINE[p0 + axis] - SPLINE[p3 + axis]) / 16.0D;
+            }
+        }
+        return (controls - 1) * SUBDIVISIONS + 1;
     }
 
-    private static float frac(float value) {
-        return value - (float) Math.floor(value);
+    private static int measureArc(int count, double limit) {
+        ARC[0] = 0.0D;
+        for (int i = 1; i < count; i++) {
+            int p = i * 3;
+            double dx = SPLINE[p] - SPLINE[p - 3], dy = SPLINE[p + 1] - SPLINE[p - 2], dz = SPLINE[p + 2] - SPLINE[p - 1];
+            double step = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            double previous = ARC[i - 1];
+            if (previous + step > limit) {
+                double t = (limit - previous) / step;
+                SPLINE[p] = SPLINE[p - 3] + t * dx;
+                SPLINE[p + 1] = SPLINE[p - 2] + t * dy;
+                SPLINE[p + 2] = SPLINE[p - 1] + t * dz;
+                ARC[i] = limit;
+                return i + 1;
+            }
+            ARC[i] = previous + step;
+        }
+        return count;
+    }
+
+    private static void calculateSides(int count, double px, double py, double pz) {
+        for (int i = 0; i < count; i++) {
+            int p = i * 3;
+            int a = Math.max(0, i - 1) * 3, b = Math.min(count - 1, i + 1) * 3;
+            double tx = SPLINE[b] - SPLINE[a], ty = SPLINE[b + 1] - SPLINE[a + 1], tz = SPLINE[b + 2] - SPLINE[a + 2];
+            double x = tz * SPLINE[p + 1] - ty * SPLINE[p + 2];
+            double y = tx * SPLINE[p + 2] - tz * SPLINE[p];
+            double z = ty * SPLINE[p] - tx * SPLINE[p + 1];
+            double norm = x * x + y * y + z * z;
+            if (norm > 1.0E-12D) {
+                double sign = x * px + y * py + z * pz < 0.0D ? -1.0D : 1.0D;
+                double inv = sign / Math.sqrt(norm);
+                px = x * inv;
+                py = y * inv;
+                pz = z * inv;
+            }
+            SIDE[p] = px;
+            SIDE[p + 1] = py;
+            SIDE[p + 2] = pz;
+        }
+    }
+
+    private static void section(Section out, int index, double t, double progress, float tip, float halfWidth,
+                                TrailConfig.TrailStyle style, TrailGradient gradient, int color, int brightness,
+                                float fade, float momentum, Vec3 forward, double pixel) {
+        int i = index * 3;
+        out.x = Mth.lerp(t, SPLINE[i], SPLINE[i + 3]);
+        out.y = Mth.lerp(t, SPLINE[i + 1], SPLINE[i + 4]);
+        out.z = Mth.lerp(t, SPLINE[i + 2], SPLINE[i + 5]);
+        out.distance = Math.sqrt(out.x * out.x + out.y * out.y + out.z * out.z);
+        out.color = TrailStyleProfile.colorAt(gradient, color, brightness, progress);
+        float cameraFade = (float) Mth.clamp((out.distance - NEAR_CULL) / NEAR_CULL, 0.0D, 1.0D);
+        out.alpha = out.color == 0 ? 0.0F : TrailStyleProfile.opacity(style, progress, momentum, tip) * cameraFade * fade;
+        double scale = halfWidth * TrailStyleProfile.width(style, progress, momentum, false, tip);
+        // 比屏幕最小宽度还细的光带和亮芯按比例补足；远处和收尾处保持连续，而不是散成亮点。
+        double depth = Math.max(0.05D, out.x * forward.x + out.y * forward.y + out.z * forward.z);
+        double half = Math.max(scale, TrailStyleProfile.MINIMUM_PIXELS * pixel * depth * 0.5D);
+        double coreHalf = Math.max(TrailStyleProfile.coreWidth(style) * scale,
+                TrailStyleProfile.CORE_PIXELS * pixel * depth * 0.5D);
+        out.core = (float) Mth.clamp(coreHalf / half, 0.0D, 1.0D);
+        out.sx = Mth.lerp(t, SIDE[i], SIDE[i + 3]) * half;
+        out.sy = Mth.lerp(t, SIDE[i + 1], SIDE[i + 4]) * half;
+        out.sz = Mth.lerp(t, SIDE[i + 2], SIDE[i + 5]) * half;
+    }
+
+    private static boolean passesThroughCamera(Section a, Section b) {
+        if (a.distance < NEAR_CULL || b.distance < NEAR_CULL) {
+            // 近端顶点的透明度已经归零，不在这里截出硬边。
+            return false;
+        }
+        double dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        double t = -(a.x * dx + a.y * dy + a.z * dz) / (dx * dx + dy * dy + dz * dz);
+        if (!(t > 0.0D && t < 1.0D)) {
+            return false;
+        }
+        double x = a.x + t * dx, y = a.y + t * dy, z = a.z + t * dz;
+        return x * x + y * y + z * z < NEAR_CULL * NEAR_CULL;
+    }
+
+    /** 两个截面各自的左右边界比例不同，四边形由四个独立顶点组成。 */
+    private static void band(VertexConsumer consumer, Matrix4f matrix, float leftStart, float leftEnd,
+                             float rightStart, float rightEnd, float leftLift, float rightLift,
+                             float leftAlpha, float rightAlpha) {
+        vertex(consumer, matrix, START, leftStart, leftLift, leftAlpha);
+        vertex(consumer, matrix, START, rightStart, rightLift, rightAlpha);
+        vertex(consumer, matrix, END, rightEnd, rightLift, rightAlpha);
+        vertex(consumer, matrix, END, leftEnd, leftLift, leftAlpha);
+    }
+
+    private static void vertex(VertexConsumer consumer, Matrix4f matrix, Section s, float side, float lift, float opacity) {
+        int color = lift == 0.0F ? s.color : TrailStyleProfile.lighter(s.color, lift);
+        consumer.vertex(matrix, (float) (s.x + side * s.sx), (float) (s.y + side * s.sy), (float) (s.z + side * s.sz))
+                .color((color >>> 16) & 255, (color >>> 8) & 255, color & 255,
+                        Mth.clamp(Math.round(s.alpha * opacity * 255.0F), 0, 255)).endVertex();
+    }
+
+    private static final class Section {
+        double x, y, z, sx, sy, sz, distance;
+        /** 亮芯半宽占光带半宽的比例。 */
+        float core;
+        float alpha;
+        int color;
     }
 }
